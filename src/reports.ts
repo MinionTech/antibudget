@@ -51,7 +51,8 @@ export function monthlyCategoryRollup(db: AntibudgetDb, month?: string): Monthly
       COUNT(*) AS transactionCount
     FROM transactions t
     LEFT JOIN categories c ON c.id = t.category_id
-    WHERE strftime('%Y-%m', t.posted_at) = ?
+    WHERE t.is_transfer = 0
+      AND strftime('%Y-%m', t.posted_at) = ?
     GROUP BY month, c.name
     ORDER BY month, totalCents
   `,
@@ -65,6 +66,7 @@ export function monthlyCategoryRollup(db: AntibudgetDb, month?: string): Monthly
       COUNT(*) AS transactionCount
     FROM transactions t
     LEFT JOIN categories c ON c.id = t.category_id
+    WHERE t.is_transfer = 0
     GROUP BY month, c.name
     ORDER BY month, totalCents
   `,

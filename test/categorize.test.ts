@@ -128,12 +128,21 @@ test("manual override prevents rule re-apply from changing category", () => {
   db2.close();
 });
 
-test("monthlyCategoryRollup groups categorized spending", () => {
+test("monthlyCategoryRollup groups categorized spending and excludes transfers", () => {
   const { paths } = setupHomeWithIngest(true);
   const db = openDatabase(paths.dbPath);
   const rows = monthlyCategoryRollup(db, "2026-01");
   assert.ok(rows.some((r) => r.categoryName === "Income" && r.totalCents === 250_000));
   assert.ok(rows.some((r) => r.categoryName === "Shopping" && r.totalCents === -8999));
+  assert.equal(
+    rows.some((r) => r.categoryName === "Transfers"),
+    false,
+  );
+  const allRows = monthlyCategoryRollup(db);
+  assert.equal(
+    allRows.some((r) => r.categoryName === "Transfers"),
+    false,
+  );
   db.close();
 });
 
