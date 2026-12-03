@@ -5,9 +5,9 @@ import path from "node:path";
 import test from "node:test";
 
 import { resolvePaths } from "../src/config.js";
-import { countTransactions, openDatabase } from "../src/db.js";
+import { countTransactions, listAccountBalances, openDatabase } from "../src/db.js";
 import { ingestOfxPaths, listOfxFiles, expandTilde, resolveIngestUserPath, pathContainsGlob } from "../src/ingest.js";
-import { parseOfxContent, parseOfxFile, ofxAmountToCents } from "../src/ofx.js";
+import { parseOfxContent, parseOfxFile, parseOfxStatements, ofxAmountToCents } from "../src/ofx.js";
 
 const repoRoot = path.join(import.meta.dirname, "..", "..");
 const fixturePath = path.join(repoRoot, "fixtures", "sample.ofx");
@@ -191,4 +191,203 @@ test("ingest is idempotent when the same OFX is processed twice", () => {
   const dbCheck = openDatabase(paths.dbPath);
   assert.equal(countTransactions(dbCheck), 5);
   dbCheck.close();
+});
+
+test("parseOfxContent scopes ACCTID to BANKACCTFROM/CCACCTFROM and ignores BANKACCTTO", () => {
+  const sgml = `OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+
+<OFX>
+<BANKMSGSRSV1>
+<STMTTRNRS>
+<STMTRS>
+<BANKACCTFROM>
+<BANKID>999
+<ACCTID>checking-from-01
+<ACCTTYPE>CHECKING
+</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN>
+<TRNTYPE>XFER
+<DTPOSTED>20260115120000
+<TRNAMT>-100.00
+<FITID>xfer-001
+<NAME>TRANSFER OUT
+<BANKACCTTO>
+<BANKID>888
+<ACCTID>savings-dest-99
+<ACCTTYPE>SAVINGS
+</BANKACCTTO>
+</STMTTRN>
+</BANKTRANLIST>
+<LEDGERBAL>
+<BALAMT>500.00
+</LEDGERBAL>
+</STMTRS>
+</STMTTRNRS>
+</BANKMSGSRSV1>
+</OFX>`;
+
+  const parsedSgml = parseOfxContent(sgml);
+  assert.equal(parsedSgml.account.acctId, "checking-from-01");
+  assert.equal(parsedSgml.account.ledgerBalanceCents, 50_000);
+  assert.equal(parsedSgml.transactions.length, 1);
+  assert.equal(parsedSgml.transactions[0].fitid, "xfer-001");
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<OFX>
+  <CREDITCARDMSGSRSV1>
+    <CCSTMTTRNRS>
+      <CCSTMTRS>
+        <CCACCTFROM><ACCTID>card-from-4242</ACCTID></CCACCTFROM>
+        <BANKTRANLIST>
+          <STMTTRN>
+            <TRNTYPE>XFER</TRNTYPE>
+            <DTPOSTED>20260116120000</DTPOSTED>
+            <TRNAMT>250.00</TRNAMT>
+            <FITID>cc-xfer-001</FITID>
+            <NAME>PAYMENT</NAME>
+            <BANKACCTTO><ACCTID>checking-dest-01</ACCTID></BANKACCTTO>
+          </STMTTRN>
+        </BANKTRANLIST>
+        <LEDGERBAL><BALAMT>-125.00</BALAMT></LEDGERBAL>
+      </CCSTMTRS>
+    </CCSTMTTRNRS>
+  </CREDITCARDMSGSRSV1>
+</OFX>`;
+
+  const parsedXml = parseOfxContent(xml);
+  assert.equal(parsedXml.account.acctId, "card-from-4242");
+  assert.equal(parsedXml.account.ledgerBalanceCents, -12_500);
+  assert.equal(parsedXml.transactions.length, 1);
+});
+
+test("parseOfxContent rejects statement genuinely missing ACCTID even with BANKACCTTO", () => {
+  assert.throws(
+    () =>
+      parseOfxContent(`<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>
+<BANKACCTFROM><BANKID>999</BANKID></BANKACCTFROM>
+<BANKTRANLIST><STMTTRN><DTPOSTED>20260115</DTPOSTED><TRNAMT>-10.00</TRNAMT><FITID>f1</FITID><BANKACCTTO><ACCTID>dest-only</ACCTID></BANKACCTTO></STMTTRN></BANKTRANLIST>
+</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`),
+    /missing ACCTID/,
+  );
+  assert.throws(
+    () =>
+      parseOfxContent(`<OFX><BANKACCTTO><ACCTID>dest-only</ACCTID></BANKACCTTO></OFX>`),
+    /missing ACCTID/,
+  );
+});
+
+test("multi-statement OFX ingests all accounts and transactions idempotently", () => {
+  const multiOfx = `OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+
+<OFX>
+<BANKMSGSRSV1>
+<STMTTRNRS>
+<TRNUID>1
+<STMTRS>
+<CURDEF>USD
+<BANKACCTFROM>
+<BANKID>999
+<ACCTID>multi-chk-01
+<ACCTTYPE>CHECKING
+</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>20260105120000
+<TRNAMT>-42.17
+<FITID>multi-chk-tx-1
+<NAME>GROCERY
+<BANKACCTTO>
+<ACCTID>external-payee-99
+</BANKACCTTO>
+</STMTTRN>
+</BANKTRANLIST>
+<LEDGERBAL>
+<BALAMT>1000.00
+</LEDGERBAL>
+</STMTRS>
+</STMTTRNRS>
+</BANKMSGSRSV1>
+<CREDITCARDMSGSRSV1>
+<CCSTMTTRNRS>
+<TRNUID>2
+<CCSTMTRS>
+<CURDEF>USD
+<CCACCTFROM>
+<ACCTID>multi-cc-02
+</CCACCTFROM>
+<BANKTRANLIST>
+<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>20260108120000
+<TRNAMT>-15.50
+<FITID>multi-cc-tx-1
+<NAME>COFFEE SHOP
+</STMTTRN>
+<STMTTRN>
+<TRNTYPE>CREDIT
+<DTPOSTED>20260109120000
+<TRNAMT>42.17
+<FITID>multi-cc-tx-2
+<NAME>PAYMENT
+</STMTTRN>
+</BANKTRANLIST>
+<LEDGERBAL>
+<BALAMT>-200.00
+</LEDGERBAL>
+</CCSTMTRS>
+</CCSTMTTRNRS>
+</CREDITCARDMSGSRSV1>
+</OFX>`;
+
+  const statements = parseOfxStatements(multiOfx);
+  assert.equal(statements.length, 2);
+  assert.equal(statements[0].account.acctId, "multi-chk-01");
+  assert.equal(statements[0].account.ledgerBalanceCents, 100_000);
+  assert.equal(statements[0].transactions.length, 1);
+  assert.equal(statements[1].account.acctId, "multi-cc-02");
+  assert.equal(statements[1].account.ledgerBalanceCents, -20_000);
+  assert.equal(statements[1].transactions.length, 2);
+
+  assert.throws(() => parseOfxContent(multiOfx), /multiple statements/);
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-multi-stmt-"));
+  try {
+    const paths = resolvePaths({ home: tmpHome, createDirs: true });
+    openDatabase(paths.dbPath).close();
+    const firstPath = path.join(paths.inbox, "multi.ofx");
+    fs.writeFileSync(firstPath, multiOfx, "utf8");
+
+    const first = ingestOfxPaths({ paths });
+    assert.equal(first.filesProcessed, 1);
+    assert.equal(first.transactionsInserted, 3);
+    assert.equal(first.transactionsSkipped, 0);
+
+    const secondPath = path.join(paths.inbox, "multi-again.ofx");
+    fs.writeFileSync(secondPath, multiOfx, "utf8");
+    const second = ingestOfxPaths({ paths });
+    assert.equal(second.filesProcessed, 1);
+    assert.equal(second.transactionsInserted, 0);
+    assert.equal(second.transactionsSkipped, 3);
+
+    const db = openDatabase(paths.dbPath);
+    assert.equal(countTransactions(db), 3);
+    const accounts = listAccountBalances(db).sort((a, b) => a.acctId.localeCompare(b.acctId));
+    assert.equal(accounts.length, 2);
+    assert.deepEqual(
+      accounts.map((a) => ({ acctId: a.acctId, ledgerBalanceCents: a.ledgerBalanceCents })),
+      [
+        { acctId: "multi-cc-02", ledgerBalanceCents: -20_000 },
+        { acctId: "multi-chk-01", ledgerBalanceCents: 100_000 },
+      ],
+    );
+    db.close();
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

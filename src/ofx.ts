@@ -18,44 +18,62 @@ export interface ParsedOfxStatement {
   transactions: ParsedOfxTransaction[];
 }
 
-/** Parse an OFX or QFX file (SGML v1 or XML v2). */
+/** Parse an OFX or QFX file (SGML v1 or XML v2) expecting a single statement. */
 export function parseOfxFile(filePath: string): ParsedOfxStatement {
   const raw = fs.readFileSync(filePath, "utf8");
   return parseOfxContent(raw);
 }
 
+/** Parse all account statement blocks from an OFX or QFX file. */
+export function parseOfxFileStatements(filePath: string): ParsedOfxStatement[] {
+  const raw = fs.readFileSync(filePath, "utf8");
+  return parseOfxStatements(raw);
+}
+
+/** Parse OFX/QFX content expecting a single account statement. */
 export function parseOfxContent(raw: string): ParsedOfxStatement {
-  const xmlLike = isXmlOfx(raw);
-  const acctIds = uniqueNonEmpty(extractAllTags(raw, "ACCTID", xmlLike));
-  if (acctIds.length === 0) {
-    throw new Error("OFX parse error: missing ACCTID");
-  }
-  if (acctIds.length > 1) {
+  const statements = parseOfxStatements(raw);
+  if (statements.length > 1) {
+    const ids = statements.map((s) => s.account.acctId).join(", ");
     throw new Error(
-      `OFX parse error: multiple ACCTID values (${acctIds.join(", ")}); split into one account per file`,
+      `OFX parse error: multiple statements (${ids}); use parseOfxStatements`,
     );
   }
-  const acctId = acctIds[0];
+  return statements[0];
+}
+
+/** Parse all account statements (`<STMTRS>` / `<CCSTMTRS>`) from OFX/QFX content. */
+export function parseOfxStatements(raw: string): ParsedOfxStatement[] {
+  const xmlLike = isXmlOfx(raw);
+  const statementBlocks = extractStatementBlocks(raw, xmlLike);
+  if (statementBlocks.length > 0) {
+    return statementBlocks.map((block) => parseStatementBlock(block, xmlLike));
+  }
+  return [parseStatementBlock(raw, xmlLike)];
+}
+
+function parseStatementBlock(block: string, xmlLike: boolean): ParsedOfxStatement {
+  const acctId = extractAccountId(block, xmlLike);
 
   let ledgerBalanceCents: number | null = null;
-  const balAmt = extractNestedAmount(raw, "LEDGERBAL", "BALAMT", xmlLike);
+  const balAmt = extractNestedAmount(block, "LEDGERBAL", "BALAMT", xmlLike);
   if (balAmt !== null) {
     ledgerBalanceCents = ofxAmountToCents(balAmt);
   }
 
   const transactions: ParsedOfxTransaction[] = [];
-  const blocks = extractStmtTrnBlocks(raw, xmlLike);
-  for (const block of blocks) {
-    const fitid = extractTag(block, "FITID", xmlLike);
-    const trnAmt = extractTag(block, "TRNAMT", xmlLike);
-    const dtPosted = extractTag(block, "DTPOSTED", xmlLike);
+  const blocks = extractStmtTrnBlocks(block, xmlLike);
+  for (const txBlock of blocks) {
+    const fitid = extractTag(txBlock, "FITID", xmlLike);
+    const trnAmt = extractTag(txBlock, "TRNAMT", xmlLike);
+    const dtPosted = extractTag(txBlock, "DTPOSTED", xmlLike);
     if (!fitid || trnAmt === null || !dtPosted) {
       throw new Error(
         "OFX parse error: STMTTRN missing required FITID, TRNAMT, or DTPOSTED",
       );
     }
-    const name = extractTag(block, "NAME", xmlLike);
-    const memo = extractTag(block, "MEMO", xmlLike);
+    const name = extractTag(txBlock, "NAME", xmlLike);
+    const memo = extractTag(txBlock, "MEMO", xmlLike);
     transactions.push({
       fitid,
       amountCents: ofxAmountToCents(trnAmt),
@@ -69,6 +87,50 @@ export function parseOfxContent(raw: string): ParsedOfxStatement {
     account: { acctId, ledgerBalanceCents },
     transactions,
   };
+}
+
+function extractStatementBlocks(raw: string, xml: boolean): string[] {
+  const re = xml
+    ? /<(?:CC)?STMTRS\b[^>]*>[\s\S]*?<\/(?:CC)?STMTRS>/gi
+    : /<(?:CC)?STMTRS\b[^>]*>[\s\S]*?(?=<\/(?:CC)?STMTRS>|<(?:CC)?STMTRS\b|<\/?(?:CC)?STMTTRNRS>|<\/?(?:BANK|CREDITCARD)MSGSRSV1>|<\/OFX>|$)/gi;
+  return collectMatches(raw, re);
+}
+
+function extractAccountId(block: string, xml: boolean): string {
+  const fromRe = xml
+    ? /<(?:BANK|CC)ACCTFROM\b[^>]*>[\s\S]*?<\/(?:BANK|CC)ACCTFROM>/gi
+    : /<(?:BANK|CC)ACCTFROM\b[^>]*>[\s\S]*?(?=<\/(?:BANK|CC)ACCTFROM>|<BANKTRANLIST|<LEDGERBAL|<AVAILBAL|<\/(?:CC)?STMTRS>|$)/gi;
+  const fromBlocks = collectMatches(block, fromRe);
+  const acctIds =
+    fromBlocks.length > 0
+      ? uniqueNonEmpty(fromBlocks.flatMap((b) => extractAllTags(b, "ACCTID", xml)))
+      : uniqueNonEmpty(extractAllTags(stripAcctToBlocks(block, xml), "ACCTID", xml));
+
+  if (acctIds.length === 0) {
+    throw new Error("OFX parse error: missing ACCTID");
+  }
+  if (acctIds.length > 1) {
+    throw new Error(
+      `OFX parse error: multiple ACCTID values (${acctIds.join(", ")}); split into one account per file`,
+    );
+  }
+  return acctIds[0];
+}
+
+function stripAcctToBlocks(content: string, xml: boolean): string {
+  const toRe = xml
+    ? /<(?:BANK|CC)ACCTTO\b[^>]*>[\s\S]*?<\/(?:BANK|CC)ACCTTO>/gi
+    : /<(?:BANK|CC)ACCTTO\b[^>]*>[\s\S]*?(?=<\/(?:BANK|CC)ACCTTO>|<\/STMTTRN>|<STMTTRN>|<\/BANKTRANLIST>|<LEDGERBAL|<\/(?:CC)?STMTRS>|$)/gi;
+  return content.replace(toRe, "");
+}
+
+function collectMatches(content: string, re: RegExp): string[] {
+  const matches: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    matches.push(m[0]);
+  }
+  return matches;
 }
 
 function isXmlOfx(raw: string): boolean {
@@ -132,7 +194,7 @@ function extractStmtTrnBlocks(content: string, xml: boolean): string[] {
     }
     return blocks;
   }
-  const re = /<STMTTRN>([\s\S]*?)(?=<STMTTRN>|<\/?BANKTRANLIST|<\/BANKTRANLIST|<\/STMTRS)/gi;
+  const re = /<STMTTRN>([\s\S]*?)(?=<STMTTRN>|<\/?BANKTRANLIST|<\/BANKTRANLIST|<\/(?:CC)?STMTRS|<LEDGERBAL|<AVAILBAL)/gi;
   const blocks: string[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(content)) !== null) {

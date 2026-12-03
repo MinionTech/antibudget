@@ -18,7 +18,7 @@ import {
   type TransactionKey,
 } from "./db.js";
 import { recordIngestHistory } from "./history.js";
-import { parseOfxFile, type ParsedOfxStatement } from "./ofx.js";
+import { parseOfxFileStatements, type ParsedOfxStatement } from "./ofx.js";
 import { loadRules, type RulesFile } from "./rules.js";
 
 export interface IngestResult {
@@ -159,13 +159,14 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
 
     try {
       for (const filePath of files) {
-        const parsed = parseOfxFile(filePath);
+        const statements = parseOfxFileStatements(filePath);
         const before = countTransactions(db);
-        ingestParsedStatement(db, parsed, insertedKeys);
+        ingestParsedStatements(db, statements, insertedKeys);
         const after = countTransactions(db);
         const inserted = after - before;
         transactionsInserted += inserted;
-        transactionsSkipped += parsed.transactions.length - inserted;
+        const totalInFile = statements.reduce((sum, s) => sum + s.transactions.length, 0);
+        transactionsSkipped += totalInFile - inserted;
 
         archiveFile(filePath, paths.archive);
       }
@@ -251,29 +252,31 @@ function resolveIngestFiles(
   return [resolved];
 }
 
-function ingestParsedStatement(
+function ingestParsedStatements(
   db: AntibudgetDb,
-  parsed: ParsedOfxStatement,
+  statements: ParsedOfxStatement[],
   insertedKeys: TransactionKey[],
 ): void {
   runInTransaction(db, () => {
-    const account = upsertAccount(
-      db,
-      parsed.account.acctId,
-      parsed.account.ledgerBalanceCents,
-    );
+    for (const parsed of statements) {
+      const account = upsertAccount(
+        db,
+        parsed.account.acctId,
+        parsed.account.ledgerBalanceCents,
+      );
 
-    for (const tx of parsed.transactions) {
-      const inserted = insertTransactionIgnore(db, {
-        accountId: account.id,
-        fitid: tx.fitid,
-        amountCents: tx.amountCents,
-        postedAt: tx.postedAt,
-        payee: tx.payee,
-        memo: tx.memo,
-      });
-      if (inserted) {
-        insertedKeys.push({ accountId: account.id, fitid: tx.fitid });
+      for (const tx of parsed.transactions) {
+        const inserted = insertTransactionIgnore(db, {
+          accountId: account.id,
+          fitid: tx.fitid,
+          amountCents: tx.amountCents,
+          postedAt: tx.postedAt,
+          payee: tx.payee,
+          memo: tx.memo,
+        });
+        if (inserted) {
+          insertedKeys.push({ accountId: account.id, fitid: tx.fitid });
+        }
       }
     }
   });
