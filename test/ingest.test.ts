@@ -391,3 +391,51 @@ VERSION:102
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("parseOfxStatements rejects unclosed XML statement blocks and keeps SGML trailing transactions without </BANKTRANLIST>", () => {
+  assert.throws(
+    () =>
+      parseOfxStatements(`<?xml version="1.0" encoding="UTF-8"?>
+<OFX>
+  <BANKMSGSRSV1>
+    <STMTTRNRS>
+      <STMTRS>
+        <BANKACCTFROM><ACCTID>a-1</ACCTID></BANKACCTFROM>
+        <BANKTRANLIST>
+          <STMTTRN><DTPOSTED>20260105</DTPOSTED><TRNAMT>-10.00</TRNAMT><FITID>f-1</FITID></STMTTRN>
+        </BANKTRANLIST>
+      </STMTRS>
+      <STMTRS>
+        <BANKACCTFROM><ACCTID>a-2</ACCTID></BANKACCTFROM>
+        <BANKTRANLIST>
+          <STMTTRN><DTPOSTED>20260106</DTPOSTED><TRNAMT>-20.00</TRNAMT><FITID>f-2</FITID></STMTTRN>
+        </BANKTRANLIST>
+    </STMTTRNRS>
+  </BANKMSGSRSV1>
+</OFX>`),
+    /unclosed STMTRS/,
+  );
+
+  const sgmlNoCloseTranList = `OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+
+<OFX>
+<BANKMSGSRSV1>
+<STMTTRNRS>
+<STMTRS>
+<BANKACCTFROM><ACCTID>sgml-open-list</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN><DTPOSTED>20260105<TRNAMT>-10.00<FITID>t-1<NAME>ONE
+<STMTTRN><DTPOSTED>20260106<TRNAMT>-20.00<FITID>t-2<NAME>TWO
+</STMTRS>
+</STMTTRNRS>
+</BANKMSGSRSV1>
+</OFX>`;
+
+  const parsed = parseOfxStatements(sgmlNoCloseTranList);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].account.acctId, "sgml-open-list");
+  assert.equal(parsed[0].transactions.length, 2);
+  assert.equal(parsed[0].transactions[1].fitid, "t-2");
+});

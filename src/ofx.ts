@@ -90,10 +90,21 @@ function parseStatementBlock(block: string, xmlLike: boolean): ParsedOfxStatemen
 }
 
 function extractStatementBlocks(raw: string, xml: boolean): string[] {
-  const re = xml
-    ? /<(?:CC)?STMTRS\b[^>]*>[\s\S]*?<\/(?:CC)?STMTRS>/gi
-    : /<(?:CC)?STMTRS\b[^>]*>[\s\S]*?(?=<\/(?:CC)?STMTRS>|<(?:CC)?STMTRS\b|<\/?(?:CC)?STMTTRNRS>|<\/?(?:BANK|CREDITCARD)MSGSRSV1>|<\/OFX>|$)/gi;
-  return collectMatches(raw, re);
+  if (xml) {
+    const blocks = collectMatches(
+      raw,
+      /<((?:CC)?STMTRS)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    );
+    const openTags = collectMatches(raw, /<(?:CC)?STMTRS\b[^>]*>/gi);
+    if (openTags.length !== blocks.length) {
+      throw new Error("OFX parse error: unclosed STMTRS/CCSTMTRS block");
+    }
+    return blocks;
+  }
+  return collectMatches(
+    raw,
+    /<(?:CC)?STMTRS\b[^>]*>[\s\S]*?(?:<\/(?:CC)?STMTRS>|(?=<(?:CC)?STMTRS\b|<\/?(?:CC)?STMTTRNRS>|<\/?(?:BANK|CREDITCARD)MSGSRSV1>|<\/OFX>|$))/gi,
+  );
 }
 
 function extractAccountId(block: string, xml: boolean): string {
@@ -194,7 +205,7 @@ function extractStmtTrnBlocks(content: string, xml: boolean): string[] {
     }
     return blocks;
   }
-  const re = /<STMTTRN>([\s\S]*?)(?=<STMTTRN>|<\/?BANKTRANLIST|<\/BANKTRANLIST|<\/(?:CC)?STMTRS|<LEDGERBAL|<AVAILBAL)/gi;
+  const re = /<STMTTRN>([\s\S]*?)(?=<STMTTRN>|<\/?BANKTRANLIST|<\/BANKTRANLIST|<\/(?:CC)?STMTRS|<LEDGERBAL|<AVAILBAL|$)/gi;
   const blocks: string[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(content)) !== null) {
