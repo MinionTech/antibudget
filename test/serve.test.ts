@@ -12,6 +12,7 @@ import {
   handleSetTransactionCategory,
   handleUndo,
 } from "../src/api.js";
+import { categorizeTransactions } from "../src/categorize.js";
 import { resolvePaths } from "../src/config.js";
 import { listAllTransactions, listCategories, openDatabase } from "../src/db.js";
 import { ingestOfxPaths } from "../src/ingest.js";
@@ -19,6 +20,7 @@ import { startAntibudgetServer } from "../src/server.js";
 
 const repoRoot = path.join(import.meta.dirname, "..", "..");
 const fixturePath = path.join(repoRoot, "fixtures", "sample.ofx");
+const rulesExamplePath = path.join(repoRoot, "fixtures", "rules.example.yaml");
 
 function setupHomeWithoutRules(): ReturnType<typeof resolvePaths> {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-m3-"));
@@ -161,4 +163,39 @@ test("set category on missing transaction does not create category", () => {
   const db = openDatabase(paths.dbPath);
   assert.equal(listCategories(db).some((c) => c.name === "Orphan"), false);
   db.close();
+});
+
+test("GET /api/reports/monthly excludes transactions marked is_transfer = 1", async () => {
+  const paths = setupHomeWithoutRules();
+  fs.copyFileSync(rulesExamplePath, paths.rulesPath);
+  categorizeTransactions({ paths });
+
+  const db = openDatabase(paths.dbPath);
+  const transferTx = listAllTransactions(db).find((t) => t.fitid === "20260122-card-payment-001");
+  assert.equal(transferTx?.isTransfer, true);
+  assert.equal(transferTx?.categoryName, "Transfers");
+  db.close();
+
+  const started = await startAntibudgetServer({ home: paths.home, port: 0 });
+  try {
+    for (const url of [
+      `${started.url}/api/reports/monthly`,
+      `${started.url}/api/reports/monthly?month=2026-01`,
+    ]) {
+      const res = await fetch(url);
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as {
+        rows: { categoryName: string | null; totalCents: number }[];
+      };
+      assert.ok(data.rows.some((r) => r.categoryName === "Shopping" && r.totalCents === -8999));
+      assert.equal(
+        data.rows.some((r) => r.categoryName === "Transfers"),
+        false,
+      );
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      started.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
 });
