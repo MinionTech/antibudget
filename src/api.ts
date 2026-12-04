@@ -18,9 +18,13 @@ import {
 } from "./history.js";
 import { setManualTransactionCategoryInDb } from "./manual.js";
 import {
+  categoryBreakdown,
+  InvalidDateRangeError,
+  listCategoryTransactions,
   listUncategorizedTransactions,
   monthlyCategoryRollup,
   monthlyIncomeExpenseSeries,
+  type DateRangeFilter,
 } from "./reports.js";
 
 const MAX_JSON_BODY_BYTES = 65_536;
@@ -200,6 +204,75 @@ export function handleGetMonthlyReport(
   }));
 }
 
+function parseDateRangeQuery(query: URLSearchParams): DateRangeFilter {
+  const month = query.get("month")?.trim() || undefined;
+  const from = query.get("from")?.trim() || undefined;
+  const to = query.get("to")?.trim() || undefined;
+  if (month && (from || to)) {
+    throw new ApiError(400, "Use either month or from/to, not both");
+  }
+  if (month) {
+    return { from: month, to: month };
+  }
+  return {
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+  };
+}
+
+export function handleGetCategoryBreakdown(
+  ctx: ApiContext,
+  query: URLSearchParams,
+): unknown {
+  const range = parseDateRangeQuery(query);
+  return withDb(ctx, (db) => {
+    try {
+      return categoryBreakdown(db, range);
+    } catch (err) {
+      if (err instanceof InvalidDateRangeError) {
+        throw new ApiError(400, err.message);
+      }
+      throw err;
+    }
+  });
+}
+
+export function handleGetCategoryTransactions(
+  ctx: ApiContext,
+  query: URLSearchParams,
+): unknown {
+  const category = query.get("category")?.trim() || undefined;
+  const uncategorizedParam = query.get("uncategorized")?.trim();
+  const uncategorized =
+    uncategorizedParam === "1" || uncategorizedParam === "true";
+
+  if ((category && uncategorized) || (!category && !uncategorized)) {
+    throw new ApiError(400, "Specify either category or uncategorized=1");
+  }
+
+  const range = parseDateRangeQuery(query);
+  const categoryName = uncategorized ? null : category!;
+  return withDb(ctx, (db) => {
+    try {
+      const transactions = listCategoryTransactions(db, {
+        categoryName,
+        ...range,
+      });
+      return {
+        categoryName,
+        from: range.from ?? null,
+        to: range.to ?? null,
+        transactions,
+      };
+    } catch (err) {
+      if (err instanceof InvalidDateRangeError) {
+        throw new ApiError(400, err.message);
+      }
+      throw err;
+    }
+  });
+}
+
 export function handleGetCashflowReport(ctx: ApiContext): unknown {
   return withDb(ctx, (db) => ({
     rows: monthlyIncomeExpenseSeries(db),
@@ -250,6 +323,12 @@ export function handleApiRequest(
     }
     if (method === "GET" && pathname === "/api/reports/monthly") {
       return { status: 200, body: handleGetMonthlyReport(ctx, query) };
+    }
+    if (method === "GET" && pathname === "/api/reports/breakdown") {
+      return { status: 200, body: handleGetCategoryBreakdown(ctx, query) };
+    }
+    if (method === "GET" && pathname === "/api/reports/breakdown/transactions") {
+      return { status: 200, body: handleGetCategoryTransactions(ctx, query) };
     }
     if (method === "GET" && pathname === "/api/reports/cashflow") {
       return { status: 200, body: handleGetCashflowReport(ctx) };
