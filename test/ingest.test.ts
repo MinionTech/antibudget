@@ -7,7 +7,15 @@ import test from "node:test";
 import { resolvePaths } from "../src/config.js";
 import { countTransactions, listAccountBalances, openDatabase } from "../src/db.js";
 import { ingestOfxPaths, listOfxFiles, expandTilde, resolveIngestUserPath, pathContainsGlob } from "../src/ingest.js";
-import { parseOfxContent, parseOfxFile, parseOfxStatements, ofxAmountToCents } from "../src/ofx.js";
+import {
+  decodeOfxBuffer,
+  ofxAmountToCents,
+  ofxDateToIso,
+  parseOfxContent,
+  parseOfxFile,
+  parseOfxFileStatements,
+  parseOfxStatements,
+} from "../src/ofx.js";
 
 const repoRoot = path.join(import.meta.dirname, "..", "..");
 const fixturePath = path.join(repoRoot, "fixtures", "sample.ofx");
@@ -438,4 +446,130 @@ VERSION:102
   assert.equal(parsed[0].account.acctId, "sgml-open-list");
   assert.equal(parsed[0].transactions.length, 2);
   assert.equal(parsed[0].transactions[1].fitid, "t-2");
+});
+
+test("ofxDateToIso handles bracketed timezone offsets, fractional seconds, and calendar validation", () => {
+  assert.equal(ofxDateToIso("20260105[-5:EST]"), "2026-01-05T05:00:00Z");
+  assert.equal(ofxDateToIso("20260105000000[-5:EST]"), "2026-01-05T05:00:00Z");
+  assert.equal(ofxDateToIso("20260105120000[-5:EST]"), "2026-01-05T17:00:00Z");
+  assert.equal(ofxDateToIso("20260105120000.500[-5:EST]"), "2026-01-05T17:00:00Z");
+  assert.equal(ofxDateToIso("20260105230000[-5:EST]"), "2026-01-06T04:00:00Z");
+  assert.equal(ofxDateToIso("20260105010000[+5.5:IST]"), "2026-01-04T19:30:00Z");
+  assert.equal(ofxDateToIso("20260105010000[+05:30:IST]"), "2026-01-04T19:30:00Z");
+  assert.equal(ofxDateToIso("20260105003000[-00:30:X]"), "2026-01-05T01:00:00Z");
+  assert.equal(ofxDateToIso("20260105120000[0:GMT]"), "2026-01-05T12:00:00Z");
+  assert.equal(ofxDateToIso("20260105"), "2026-01-05T00:00:00Z");
+
+  for (const invalid of [
+    "20260105[bad]",
+    "20260230",
+    "20260105120000[+15:XX]",
+    "20260105120000[-05:60:XX]",
+    "2026010",
+  ]) {
+    assert.throws(() => ofxDateToIso(invalid), /Invalid DTPOSTED/);
+  }
+});
+
+test("parseOfxFile, parseOfxFileStatements, and ingestOfxPaths decode CHARSET:1252 and UTF-8 cleanly", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-win1252-home-"));
+  const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-win1252-src-"));
+  try {
+    const preOfx = Buffer.from(
+      [
+        "OFXHEADER:100",
+        "DATA:OFXSGML",
+        "VERSION:102",
+        "SECURITY:NONE",
+        "ENCODING:USASCII",
+        "CHARSET:1252",
+        "COMPRESSION:NONE",
+        "OLDFILEUID:NONE",
+        "NEWFILEUID:NONE",
+        "",
+        "<OFX>",
+        "<BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+        "<BANKACCTFROM><ACCTID>msmoney-1252</BANKACCTFROM>",
+        "<BANKTRANLIST>",
+        "<STMTTRN><DTPOSTED>20260105[-5:EST]<TRNAMT>-14.25<FITID>cp1252-1<NAME>",
+      ].join("\n"),
+      "ascii",
+    );
+    // Windows-1252 bytes: 0xC9 (É), "picerie ", 0x80 (€), " ", 0x92 (’), 0xE9 (é)
+    const cp1252Name = Buffer.concat([
+      Buffer.from([0xc9]),
+      Buffer.from("picerie ", "ascii"),
+      Buffer.from([0x80, 0x20, 0x92, 0xe9]),
+    ]);
+    const midOfx = Buffer.from(
+      "\n<MEMO>Caf",
+      "ascii",
+    );
+    const cp1252MemoTail = Buffer.from([0xe9]);
+    const postOfx = Buffer.from(
+      [
+        "",
+        "<STMTTRN><DTPOSTED>20260105120000[-5:EST]<TRNAMT>-9.00<FITID>cp1252-2<NAME>Bistro",
+        "</BANKTRANLIST>",
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1>",
+        "</OFX>",
+      ].join("\n"),
+      "ascii",
+    );
+
+    const fileBytes = Buffer.concat([preOfx, cp1252Name, midOfx, cp1252MemoTail, postOfx]);
+    const filePath = path.join(exportDir, "msmoney-1252.ofx");
+    fs.writeFileSync(filePath, fileBytes);
+
+    const parsed = parseOfxFile(filePath);
+    assert.equal(parsed.account.acctId, "msmoney-1252");
+    assert.equal(parsed.transactions.length, 2);
+    assert.equal(parsed.transactions[0].postedAt, "2026-01-05T05:00:00Z");
+    assert.equal(parsed.transactions[0].payee, "Épicerie € ’é");
+    assert.equal(parsed.transactions[0].memo, "Café");
+    assert.ok(!parsed.transactions[0].payee?.includes("\uFFFD"));
+    assert.ok(!parsed.transactions[0].memo?.includes("\uFFFD"));
+    assert.equal(parsed.transactions[1].postedAt, "2026-01-05T17:00:00Z");
+
+    const parsedMulti = parseOfxFileStatements(filePath);
+    assert.equal(parsedMulti.length, 1);
+    assert.equal(parsedMulti[0].transactions[0].payee, "Épicerie € ’é");
+
+    const paths = resolvePaths({ home: tmpHome, createDirs: true });
+    openDatabase(paths.dbPath).close();
+    const ingestResult = ingestOfxPaths({ paths, sourcePath: filePath });
+    assert.equal(ingestResult.filesProcessed, 1);
+    assert.equal(ingestResult.transactionsInserted, 2);
+
+    // UTF-8 headers and XML UTF-8 continue to decode multibyte UTF-8 accurately.
+    const utf8Ofx = Buffer.from(
+      "OFXHEADER:100\nENCODING:UTF-8\nCHARSET:NONE\n\n<OFX><NAME>Café ☕</OFX>",
+      "utf8",
+    );
+    assert.ok(decodeOfxBuffer(utf8Ofx).includes("Café ☕"));
+
+    const xmlUtf8 = Buffer.from(
+      '<?xml version="1.0" encoding="UTF-8"?><OFX><NAME>Crème brûlée</NAME></OFX>',
+      "utf8",
+    );
+    assert.ok(decodeOfxBuffer(xmlUtf8).includes("Crème brûlée"));
+
+    // ENCODING:1252 without CHARSET still decodes as Windows-1252.
+    const encodingOnly1252 = Buffer.concat([
+      Buffer.from("OFXHEADER:100\nENCODING:1252\n\n<OFX><NAME>Caf", "ascii"),
+      Buffer.from([0xe9]),
+      Buffer.from("</OFX>", "ascii"),
+    ]);
+    assert.ok(decodeOfxBuffer(encodingOnly1252).includes("Café"));
+
+    // Body text must not spoof header encoding detection.
+    const bodySpoofUtf8 = Buffer.from(
+      'OFXHEADER:100\nENCODING:UTF-8\n\n<OFX><MEMO>CHARSET:1252 <?xml encoding="WINDOWS-1252"?> — Café</MEMO></OFX>',
+      "utf8",
+    );
+    assert.ok(decodeOfxBuffer(bodySpoofUtf8).includes("— Café"));
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(exportDir, { recursive: true, force: true });
+  }
 });
