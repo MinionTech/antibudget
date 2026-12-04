@@ -170,13 +170,17 @@ function setActivePreset(activePreset) {
   }
 }
 
-function hideDrilldown() {
-  ++drilldownSeq;
-  selectedCategoryKey = undefined;
+function clearDrilldownPanel() {
   const panel = document.getElementById("drilldown-panel");
   if (panel) panel.hidden = true;
   const tbody = document.getElementById("drilldown-body");
   if (tbody) tbody.replaceChildren();
+}
+
+function hideDrilldown() {
+  ++drilldownSeq;
+  selectedCategoryKey = undefined;
+  clearDrilldownPanel();
   for (const row of document.querySelectorAll("#monthly-body tr.selected-row")) {
     row.classList.remove("selected-row");
   }
@@ -233,9 +237,17 @@ async function openDrilldown(categoryName) {
     }
   }
   const seq = ++drilldownSeq;
-  const data = await loadCategoryTransactions(categoryName, currentRange.from, currentRange.to);
-  if (seq !== drilldownSeq) return;
-  renderDrilldown(categoryName, data.transactions);
+  clearDrilldownPanel();
+  try {
+    const data = await loadCategoryTransactions(categoryName, currentRange.from, currentRange.to);
+    if (seq !== drilldownSeq) return;
+    renderDrilldown(categoryName, data.transactions);
+  } catch (err) {
+    if (seq === drilldownSeq) {
+      hideDrilldown();
+    }
+    throw err;
+  }
 }
 
 function renderBreakdownTable(rows) {
@@ -401,13 +413,21 @@ async function refreshBreakdown() {
 
   if (stillPresent) {
     const seq = ++drilldownSeq;
-    const txData = await loadCategoryTransactions(
-      stillPresent.categoryName,
-      currentRange.from,
-      currentRange.to,
-    );
-    if (seq === drilldownSeq && reqSeq === breakdownSeq) {
-      renderDrilldown(stillPresent.categoryName, txData.transactions);
+    clearDrilldownPanel();
+    try {
+      const txData = await loadCategoryTransactions(
+        stillPresent.categoryName,
+        currentRange.from,
+        currentRange.to,
+      );
+      if (seq === drilldownSeq && reqSeq === breakdownSeq) {
+        renderDrilldown(stillPresent.categoryName, txData.transactions);
+      }
+    } catch (err) {
+      if (seq === drilldownSeq && reqSeq === breakdownSeq) {
+        hideDrilldown();
+      }
+      throw err;
     }
   }
 }
@@ -418,16 +438,16 @@ async function init() {
   renderCashflow(cashflow.rows);
 
   const now = new Date();
-  const fallbackMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-  anchorMonth = cashflow.rows.length
+  anchorMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const initialMonth = cashflow.rows.length
     ? cashflow.rows[cashflow.rows.length - 1].month
-    : fallbackMonth;
+    : anchorMonth;
 
   const fromInput = document.getElementById("range-from");
   const toInput = document.getElementById("range-to");
-  const initialRange = computePresetRange("this-month");
-  if (fromInput instanceof HTMLInputElement) fromInput.value = initialRange.from;
-  if (toInput instanceof HTMLInputElement) toInput.value = initialRange.to;
+  if (fromInput instanceof HTMLInputElement) fromInput.value = initialMonth;
+  if (toInput instanceof HTMLInputElement) toInput.value = initialMonth;
+  setActivePreset(initialMonth === anchorMonth ? "this-month" : "");
 
   for (const btn of document.querySelectorAll(".preset-btn")) {
     btn.addEventListener("click", () => {
