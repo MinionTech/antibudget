@@ -130,6 +130,7 @@ let currentRange = { from: "", to: "" };
 let selectedCategoryKey;
 let anchorMonth = "";
 let drilldownSeq = 0;
+let breakdownSeq = 0;
 
 function categoryKey(categoryName) {
   return categoryName === null ? "__uncategorized__" : `cat:${categoryName}`;
@@ -170,6 +171,7 @@ function setActivePreset(activePreset) {
 }
 
 function hideDrilldown() {
+  ++drilldownSeq;
   selectedCategoryKey = undefined;
   const panel = document.getElementById("drilldown-panel");
   if (panel) panel.hidden = true;
@@ -365,12 +367,16 @@ function renderSankey(rows) {
 async function refreshBreakdown() {
   const fromInput = document.getElementById("range-from");
   const toInput = document.getElementById("range-to");
-  currentRange = {
+  const nextRange = {
     from: fromInput instanceof HTMLInputElement ? fromInput.value : "",
     to: toInput instanceof HTMLInputElement ? toInput.value : "",
   };
+  const reqSeq = ++breakdownSeq;
 
-  const data = await loadBreakdown(currentRange.from, currentRange.to);
+  const data = await loadBreakdown(nextRange.from, nextRange.to);
+  if (reqSeq !== breakdownSeq) return;
+  currentRange = nextRange;
+
   const summary = document.getElementById("range-summary");
   if (summary) {
     const periodText =
@@ -400,7 +406,7 @@ async function refreshBreakdown() {
       currentRange.from,
       currentRange.to,
     );
-    if (seq === drilldownSeq) {
+    if (seq === drilldownSeq && reqSeq === breakdownSeq) {
       renderDrilldown(stillPresent.categoryName, txData.transactions);
     }
   }
