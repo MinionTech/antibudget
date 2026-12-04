@@ -554,6 +554,14 @@ test("parseOfxFile, parseOfxFileStatements, and ingestOfxPaths decode CHARSET:12
     );
     assert.ok(decodeOfxBuffer(xmlUtf8).includes("Crème brûlée"));
 
+    // ENCODING:1252 without CHARSET still decodes as Windows-1252.
+    const encodingOnly1252 = Buffer.concat([
+      Buffer.from("OFXHEADER:100\nENCODING:1252\n\n<OFX><NAME>Caf", "ascii"),
+      Buffer.from([0xe9]),
+      Buffer.from("</OFX>", "ascii"),
+    ]);
+    assert.ok(decodeOfxBuffer(encodingOnly1252).includes("Café"));
+
     // Body text must not spoof header encoding detection.
     const bodySpoofUtf8 = Buffer.from(
       'OFXHEADER:100\nENCODING:UTF-8\n\n<OFX><MEMO>CHARSET:1252 <?xml encoding="WINDOWS-1252"?> — Café</MEMO></OFX>',

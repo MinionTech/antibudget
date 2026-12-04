@@ -32,6 +32,16 @@ export function parseOfxFileStatements(filePath: string): ParsedOfxStatement[] {
 
 type SupportedOfxEncoding = "utf-8" | "windows-1252" | "utf-16le" | "utf-16be";
 
+const UTF8_ENCODINGS = new Set(["UTF-8", "UTF8", "65001"]);
+const WIN1252_ENCODINGS = new Set([
+  "1252",
+  "CP1252",
+  "WINDOWS-1252",
+  "ISO-8859-1",
+  "8859-1",
+  "LATIN1",
+]);
+
 /** Decode raw OFX/QFX file bytes using BOM, XML encoding, or OFX v1 header charset. */
 export function decodeOfxBuffer(bytes: Uint8Array): string {
   const encoding = detectOfxEncoding(bytes);
@@ -61,14 +71,7 @@ function detectOfxEncoding(bytes: Uint8Array): SupportedOfxEncoding {
   if (xmlEncoding === "UTF-8" || xmlEncoding === "UTF8") {
     return "utf-8";
   }
-  if (
-    xmlEncoding === "WINDOWS-1252" ||
-    xmlEncoding === "CP1252" ||
-    xmlEncoding === "1252" ||
-    xmlEncoding === "ISO-8859-1" ||
-    xmlEncoding === "8859-1" ||
-    xmlEncoding === "LATIN1"
-  ) {
+  if (xmlEncoding && WIN1252_ENCODINGS.has(xmlEncoding)) {
     return "windows-1252";
   }
 
@@ -91,19 +94,13 @@ function detectOfxEncoding(bytes: Uint8Array): SupportedOfxEncoding {
   if (
     encodingHeader === "UTF-8" ||
     encodingHeader === "UTF8" ||
-    charsetHeader === "UTF-8" ||
-    charsetHeader === "UTF8" ||
-    charsetHeader === "65001"
+    (charsetHeader !== undefined && UTF8_ENCODINGS.has(charsetHeader))
   ) {
     return "utf-8";
   }
   if (
-    charsetHeader === "1252" ||
-    charsetHeader === "CP1252" ||
-    charsetHeader === "WINDOWS-1252" ||
-    charsetHeader === "ISO-8859-1" ||
-    charsetHeader === "8859-1" ||
-    charsetHeader === "LATIN1"
+    (encodingHeader !== undefined && WIN1252_ENCODINGS.has(encodingHeader)) ||
+    (charsetHeader !== undefined && WIN1252_ENCODINGS.has(charsetHeader))
   ) {
     return "windows-1252";
   }
