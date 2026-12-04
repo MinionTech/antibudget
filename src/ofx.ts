@@ -20,14 +20,95 @@ export interface ParsedOfxStatement {
 
 /** Parse an OFX or QFX file (SGML v1 or XML v2) expecting a single statement. */
 export function parseOfxFile(filePath: string): ParsedOfxStatement {
-  const raw = fs.readFileSync(filePath, "utf8");
-  return parseOfxContent(raw);
+  const bytes = fs.readFileSync(filePath);
+  return parseOfxContent(decodeOfxBuffer(bytes));
 }
 
 /** Parse all account statement blocks from an OFX or QFX file. */
 export function parseOfxFileStatements(filePath: string): ParsedOfxStatement[] {
-  const raw = fs.readFileSync(filePath, "utf8");
-  return parseOfxStatements(raw);
+  const bytes = fs.readFileSync(filePath);
+  return parseOfxStatements(decodeOfxBuffer(bytes));
+}
+
+type SupportedOfxEncoding = "utf-8" | "windows-1252" | "utf-16le" | "utf-16be";
+
+/** Decode raw OFX/QFX file bytes using BOM, XML encoding, or OFX v1 header charset. */
+export function decodeOfxBuffer(bytes: Uint8Array): string {
+  const encoding = detectOfxEncoding(bytes);
+  return new TextDecoder(encoding).decode(bytes);
+}
+
+function detectOfxEncoding(bytes: Uint8Array): SupportedOfxEncoding {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return "utf-8";
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return "utf-16le";
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return "utf-16be";
+  }
+
+  const rawHeader = new TextDecoder("latin1").decode(
+    bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
+  );
+  const ofxStart = rawHeader.search(/<OFX[\s>]/i);
+  const header = ofxStart === -1 ? rawHeader : rawHeader.slice(0, ofxStart);
+
+  const xmlEncoding = /<\?xml\b[^>]*\bencoding=["']([^"']+)["']/i.exec(header)?.[1]
+    ?.trim()
+    .toUpperCase();
+  if (xmlEncoding === "UTF-8" || xmlEncoding === "UTF8") {
+    return "utf-8";
+  }
+  if (
+    xmlEncoding === "WINDOWS-1252" ||
+    xmlEncoding === "CP1252" ||
+    xmlEncoding === "1252" ||
+    xmlEncoding === "ISO-8859-1" ||
+    xmlEncoding === "8859-1" ||
+    xmlEncoding === "LATIN1"
+  ) {
+    return "windows-1252";
+  }
+
+  let encodingHeader: string | undefined;
+  let charsetHeader: string | undefined;
+  for (const line of header.split(/\r?\n/)) {
+    const match = /^\s*([A-Za-z0-9_-]+)\s*:\s*([^\r\n]+?)\s*$/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const key = match[1].toUpperCase();
+    const value = match[2].toUpperCase();
+    if (key === "ENCODING") {
+      encodingHeader = value;
+    } else if (key === "CHARSET") {
+      charsetHeader = value;
+    }
+  }
+
+  if (
+    encodingHeader === "UTF-8" ||
+    encodingHeader === "UTF8" ||
+    charsetHeader === "UTF-8" ||
+    charsetHeader === "UTF8" ||
+    charsetHeader === "65001"
+  ) {
+    return "utf-8";
+  }
+  if (
+    charsetHeader === "1252" ||
+    charsetHeader === "CP1252" ||
+    charsetHeader === "WINDOWS-1252" ||
+    charsetHeader === "ISO-8859-1" ||
+    charsetHeader === "8859-1" ||
+    charsetHeader === "LATIN1"
+  ) {
+    return "windows-1252";
+  }
+
+  return "utf-8";
 }
 
 /** Parse OFX/QFX content expecting a single account statement. */
@@ -299,18 +380,69 @@ function decimalStringToCents(normalized: string, negative: boolean, raw: string
   return Number(signed);
 }
 
-function ofxDateToIso(dtPosted: string): string {
-  const digits = dtPosted.replace(/\D/g, "");
-  if (digits.length < 8) {
+/** Parse an OFX DTPOSTED timestamp (with optional fractional seconds and `[offset:TZ]` suffix) into ISO-8601 UTC. */
+export function ofxDateToIso(dtPosted: string): string {
+  const trimmed = dtPosted.trim();
+  const match =
+    /^(\d{4})(\d{2})(\d{2})(?:(\d{2})(?:(\d{2})(?:(\d{2})(?:\.\d+)?)?)?)?(?:\[([^\]]+)\])?$/.exec(
+      trimmed,
+    );
+  if (!match) {
     throw new Error(`Invalid DTPOSTED: ${dtPosted}`);
   }
-  const year = digits.slice(0, 4);
-  const month = digits.slice(4, 6);
-  const day = digits.slice(6, 8);
-  const hour = digits.length >= 10 ? digits.slice(8, 10) : "00";
-  const minute = digits.length >= 12 ? digits.slice(10, 12) : "00";
-  const second = digits.length >= 14 ? digits.slice(12, 14) : "00";
-  return `${year}-${month}-${day}T${hour}:${minute}:${second}Z`;
+
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  const hour = match[4] ? Number.parseInt(match[4], 10) : 0;
+  const minute = match[5] ? Number.parseInt(match[5], 10) : 0;
+  const second = match[6] ? Number.parseInt(match[6], 10) : 0;
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new Error(`Invalid DTPOSTED: ${dtPosted}`);
+  }
+
+  const baseDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    baseDate.getUTCFullYear() !== year ||
+    baseDate.getUTCMonth() !== month - 1 ||
+    baseDate.getUTCDate() !== day
+  ) {
+    throw new Error(`Invalid DTPOSTED: ${dtPosted}`);
+  }
+
+  const offsetMinutes = match[7] !== undefined ? parseOfxTimezoneOffsetMinutes(match[7], dtPosted) : 0;
+  const utcMs = baseDate.getTime() - offsetMinutes * 60_000;
+  return new Date(utcMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function parseOfxTimezoneOffsetMinutes(tzSpec: string, rawDtPosted: string): number {
+  const trimmed = tzSpec.trim();
+  const hmMatch = /^([+-]?\d{1,2}):(\d{2})(?::[^\]]+)?$/.exec(trimmed);
+  if (hmMatch) {
+    const sign = hmMatch[1].startsWith("-") ? -1 : 1;
+    const absHours = Number.parseInt(hmMatch[1].replace(/^[+-]/, ""), 10);
+    const minutes = Number.parseInt(hmMatch[2], 10);
+    if (minutes >= 60) {
+      throw new Error(`Invalid DTPOSTED: ${rawDtPosted}`);
+    }
+    const offsetMinutes = sign * (absHours * 60 + minutes);
+    if (!Number.isFinite(offsetMinutes) || Math.abs(offsetMinutes) > 14 * 60) {
+      throw new Error(`Invalid DTPOSTED: ${rawDtPosted}`);
+    }
+    return offsetMinutes;
+  }
+
+  const decMatch = /^([+-]?\d{1,2}(?:\.\d+)?)(?::[^\]]+)?$/.exec(trimmed);
+  if (decMatch) {
+    const offsetMinutes = Math.round(Number(decMatch[1]) * 60);
+    if (!Number.isFinite(offsetMinutes) || Math.abs(offsetMinutes) > 14 * 60) {
+      throw new Error(`Invalid DTPOSTED: ${rawDtPosted}`);
+    }
+    return offsetMinutes;
+  }
+
+  throw new Error(`Invalid DTPOSTED: ${rawDtPosted}`);
 }
 
 function decodeXmlEntities(value: string): string {
