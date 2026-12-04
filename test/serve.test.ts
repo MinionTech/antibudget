@@ -14,8 +14,20 @@ import {
 } from "../src/api.js";
 import { categorizeTransactions } from "../src/categorize.js";
 import { resolvePaths } from "../src/config.js";
-import { listAllTransactions, listCategories, openDatabase } from "../src/db.js";
+import {
+  getOrCreateCategory,
+  insertTransactionIgnore,
+  listAllTransactions,
+  listCategories,
+  openDatabase,
+  upsertAccount,
+} from "../src/db.js";
 import { ingestOfxPaths } from "../src/ingest.js";
+import {
+  categoryBreakdown,
+  InvalidDateRangeError,
+  listCategoryTransactions,
+} from "../src/reports.js";
 import { startAntibudgetServer } from "../src/server.js";
 
 const repoRoot = path.join(import.meta.dirname, "..", "..");
@@ -193,6 +205,272 @@ test("GET /api/reports/monthly excludes transactions marked is_transfer = 1", as
         false,
       );
     }
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      started.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+});
+
+function setupMultiMonthBreakdownHome(): ReturnType<typeof resolvePaths> {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-breakdown-"));
+  const paths = resolvePaths({ home: tmpHome, createDirs: true });
+  const db = openDatabase(paths.dbPath);
+  try {
+    const acct = upsertAccount(db, "acct-main", 500_000);
+    const groceriesId = getOrCreateCategory(db, "Groceries");
+    const diningId = getOrCreateCategory(db, "Dining");
+    const salaryId = getOrCreateCategory(db, "Salary");
+    const transfersId = getOrCreateCategory(db, "Transfers");
+
+    const fixtures: {
+      fitid: string;
+      postedAt: string;
+      amountCents: number;
+      payee: string;
+      memo: string;
+      categoryId: number | null;
+      isTransfer?: boolean;
+    }[] = [
+      {
+        fitid: "tx-dec-groceries",
+        postedAt: "2025-12-15T12:00:00Z",
+        amountCents: -10_000,
+        payee: "DEC GROCERY",
+        memo: "Holiday food",
+        categoryId: groceriesId,
+      },
+      {
+        fitid: "tx-jan-salary",
+        postedAt: "2026-01-05T12:00:00Z",
+        amountCents: 300_000,
+        payee: "EMPLOYER",
+        memo: "Jan payroll",
+        categoryId: salaryId,
+      },
+      {
+        fitid: "tx-jan-groceries-early",
+        postedAt: "2026-01-10T12:00:00Z",
+        amountCents: -6_000,
+        payee: "COOP",
+        memo: "Produce",
+        categoryId: groceriesId,
+      },
+      {
+        fitid: "tx-jan-dining",
+        postedAt: "2026-01-15T12:00:00Z",
+        amountCents: -3_000,
+        payee: "BISTRO",
+        memo: "Dinner",
+        categoryId: diningId,
+      },
+      {
+        fitid: "tx-jan-uncat",
+        postedAt: "2026-01-20T12:00:00Z",
+        amountCents: -1_000,
+        payee: "CORNER SHOP",
+        memo: "Snacks",
+        categoryId: null,
+      },
+      {
+        fitid: "tx-jan-transfer",
+        postedAt: "2026-01-25T12:00:00Z",
+        amountCents: -50_000,
+        payee: "CARD PAYMENT",
+        memo: "Transfer out",
+        categoryId: transfersId,
+        isTransfer: true,
+      },
+      {
+        fitid: "tx-feb-midnight",
+        postedAt: "2026-02-01T00:00:00.000Z",
+        amountCents: -5_000,
+        payee: "FEB GROCERY",
+        memo: "Midnight boundary",
+        categoryId: groceriesId,
+      },
+      {
+        fitid: "tx-mar-dining",
+        postedAt: "2026-03-04T12:00:00Z",
+        amountCents: -2_000,
+        payee: "CAFE",
+        memo: "Coffee",
+        categoryId: diningId,
+      },
+    ];
+
+    for (const tx of fixtures) {
+      insertTransactionIgnore(db, {
+        accountId: acct.id,
+        fitid: tx.fitid,
+        amountCents: tx.amountCents,
+        postedAt: tx.postedAt,
+        payee: tx.payee,
+        memo: tx.memo,
+      });
+      if (tx.categoryId !== null) {
+        db.prepare(
+          "UPDATE transactions SET category_id = ?, is_transfer = ? WHERE account_id = ? AND fitid = ?",
+        ).run(tx.categoryId, tx.isTransfer ? 1 : 0, acct.id, tx.fitid);
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return paths;
+}
+
+test("categoryBreakdown and listCategoryTransactions filter date ranges, calculate % spend, and exclude transfers", () => {
+  const paths = setupMultiMonthBreakdownHome();
+  const db = openDatabase(paths.dbPath);
+  try {
+    // Single-month breakdown (2026-01): Groceries -6000 (60%), Dining -3000 (30%), (uncategorized) -1000 (10%), Salary +300000 (null)
+    const jan = categoryBreakdown(db, { from: "2026-01", to: "2026-01" });
+    assert.equal(jan.totalSpendingCents, -10_000);
+    assert.equal(jan.totalIncomeCents, 300_000);
+    assert.deepEqual(jan.rows, [
+      { categoryName: "Groceries", totalCents: -6_000, transactionCount: 1, spendingSharePct: 60 },
+      { categoryName: "Dining", totalCents: -3_000, transactionCount: 1, spendingSharePct: 30 },
+      { categoryName: null, totalCents: -1_000, transactionCount: 1, spendingSharePct: 10 },
+      { categoryName: "Salary", totalCents: 300_000, transactionCount: 1, spendingSharePct: null },
+    ]);
+
+    // Multi-month range across 2026-01..2026-02 includes exact-midnight 2026-02-01T00:00:00.000Z tx
+    const janFeb = categoryBreakdown(db, { from: "2026-01", to: "2026-02" });
+    assert.equal(janFeb.totalSpendingCents, -15_000);
+    const febGroceries = janFeb.rows.find((r) => r.categoryName === "Groceries");
+    assert.deepEqual(febGroceries, {
+      categoryName: "Groceries",
+      totalCents: -11_000,
+      transactionCount: 2,
+      spendingSharePct: 73.3,
+    });
+
+    // Day-level range includes exact-midnight start bound and excludes transactions outside range
+    const dayRange = categoryBreakdown(db, { from: "2026-02-01", to: "2026-02-01" });
+    assert.equal(dayRange.totalSpendingCents, -5_000);
+    assert.deepEqual(dayRange.rows, [
+      { categoryName: "Groceries", totalCents: -5_000, transactionCount: 1, spendingSharePct: 100 },
+    ]);
+
+    // All-time breakdown excludes Transfers and rolls up Dec..Mar
+    const all = categoryBreakdown(db);
+    assert.equal(all.totalSpendingCents, -27_000);
+    assert.equal(all.rows.some((r) => r.categoryName === "Transfers"), false);
+    assert.equal(all.rows.find((r) => r.categoryName === "Groceries")?.totalCents, -21_000);
+
+    // Drill-down: named category & uncategorized, ordered newest-first, excludes transfers
+    const groceriesTxs = listCategoryTransactions(db, {
+      categoryName: "Groceries",
+      from: "2026-01",
+      to: "2026-02",
+    });
+    assert.deepEqual(
+      groceriesTxs.map((t) => t.fitid),
+      ["tx-feb-midnight", "tx-jan-groceries-early"],
+    );
+
+    const uncatTxs = listCategoryTransactions(db, {
+      categoryName: null,
+      from: "2026-01",
+      to: "2026-03",
+    });
+    assert.deepEqual(
+      uncatTxs.map((t) => t.fitid),
+      ["tx-jan-uncat"],
+    );
+
+    const transferTxs = listCategoryTransactions(db, { categoryName: "Transfers" });
+    assert.deepEqual(transferTxs, []);
+
+    for (const bad of [
+      { from: "2026-13" },
+      { to: "2026-02-30" },
+      { from: "not-a-date" },
+      { from: "2026-03", to: "2026-01" },
+      { from: "2026-01-15", to: "2026-01-10" },
+    ]) {
+      assert.throws(() => categoryBreakdown(db, bad), InvalidDateRangeError);
+      assert.throws(
+        () => listCategoryTransactions(db, { categoryName: "Groceries", ...bad }),
+        InvalidDateRangeError,
+      );
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("HTTP breakdown, drill-down, validation, and /reflection UI markup", async () => {
+  const paths = setupMultiMonthBreakdownHome();
+  const started = await startAntibudgetServer({ home: paths.home, port: 0 });
+  try {
+    const breakdownRes = await fetch(
+      `${started.url}/api/reports/breakdown?from=2026-01&to=2026-03`,
+    );
+    assert.equal(breakdownRes.status, 200);
+    const breakdown = (await breakdownRes.json()) as {
+      from: string | null;
+      to: string | null;
+      totalSpendingCents: number;
+      rows: { categoryName: string | null; totalCents: number; spendingSharePct: number | null }[];
+    };
+    assert.equal(breakdown.from, "2026-01");
+    assert.equal(breakdown.to, "2026-03");
+    assert.equal(breakdown.totalSpendingCents, -17_000);
+    assert.equal(
+      breakdown.rows.find((r) => r.categoryName === "Dining")?.totalCents,
+      -5_000,
+    );
+
+    const monthAliasRes = await fetch(`${started.url}/api/reports/breakdown?month=2026-01`);
+    assert.equal(monthAliasRes.status, 200);
+    const monthAlias = (await monthAliasRes.json()) as { totalSpendingCents: number };
+    assert.equal(monthAlias.totalSpendingCents, -10_000);
+
+    const catTxRes = await fetch(
+      `${started.url}/api/reports/breakdown/transactions?category=Dining&from=2026-01&to=2026-03`,
+    );
+    assert.equal(catTxRes.status, 200);
+    const catTx = (await catTxRes.json()) as { transactions: { fitid: string }[] };
+    assert.deepEqual(
+      catTx.transactions.map((t) => t.fitid),
+      ["tx-mar-dining", "tx-jan-dining"],
+    );
+
+    const uncatTxRes = await fetch(
+      `${started.url}/api/reports/breakdown/transactions?uncategorized=1&from=2026-01&to=2026-03`,
+    );
+    assert.equal(uncatTxRes.status, 200);
+    const uncatTx = (await uncatTxRes.json()) as {
+      categoryName: string | null;
+      transactions: { fitid: string }[];
+    };
+    assert.equal(uncatTx.categoryName, null);
+    assert.deepEqual(
+      uncatTx.transactions.map((t) => t.fitid),
+      ["tx-jan-uncat"],
+    );
+
+    for (const badUrl of [
+      `${started.url}/api/reports/breakdown?from=2026-03&to=2026-01`,
+      `${started.url}/api/reports/breakdown?month=2026-01&from=2026-01`,
+      `${started.url}/api/reports/breakdown?from=2026-02-30`,
+      `${started.url}/api/reports/breakdown/transactions`,
+      `${started.url}/api/reports/breakdown/transactions?category=Dining&uncategorized=1`,
+    ]) {
+      const badRes = await fetch(badUrl);
+      assert.equal(badRes.status, 400);
+    }
+
+    const htmlRes = await fetch(`${started.url}/reflection`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /data-preset="last-3-months"/);
+    assert.match(html, /id="range-from"/);
+    assert.match(html, /id="range-to"/);
+    assert.match(html, /% Spend/);
+    assert.match(html, /id="drilldown-panel"/);
   } finally {
     await new Promise<void>((resolve, reject) => {
       started.server.close((err) => (err ? reject(err) : resolve()));
