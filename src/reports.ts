@@ -46,6 +46,28 @@ export interface CategoryTransactionRow {
   categoryName: string | null;
 }
 
+export interface IncomeExpenseMatrixRow {
+  categoryName: string | null;
+  monthlyCents: number[];
+  totalCents: number;
+  averageCents: number;
+}
+
+export interface IncomeExpenseMatrixReport {
+  months: string[];
+  incomeRows: IncomeExpenseMatrixRow[];
+  expenseRows: IncomeExpenseMatrixRow[];
+  incomeSubtotalByMonth: number[];
+  incomeTotalCents: number;
+  incomeAverageCents: number;
+  expenseSubtotalByMonth: number[];
+  expenseTotalCents: number;
+  expenseAverageCents: number;
+  netByMonth: number[];
+  netTotalCents: number;
+  netAverageCents: number;
+}
+
 export interface MonthlyCashflowRow {
   month: string;
   incomeCents: number;
@@ -285,6 +307,142 @@ export function listCategoryTransactions(
   `,
     )
     .all(...params) as unknown as CategoryTransactionRow[];
+}
+
+function sumColumn(rows: IncomeExpenseMatrixRow[], monthCount: number): number[] {
+  const totals = new Array<number>(monthCount).fill(0);
+  for (const row of rows) {
+    for (let i = 0; i < monthCount; i += 1) {
+      totals[i] += row.monthlyCents[i];
+    }
+  }
+  return totals;
+}
+
+function roundAverage(totalCents: number, monthCount: number): number {
+  return monthCount > 0 ? Math.round(totalCents / monthCount) : 0;
+}
+
+/** Build a YNAB-style category-by-month Income vs. Expense matrix (excluding transfers). */
+export function incomeExpenseCategoryMatrix(
+  db: AntibudgetDb,
+  options: { months?: number } = {},
+): IncomeExpenseMatrixReport {
+  if (
+    options.months !== undefined &&
+    (!Number.isInteger(options.months) || options.months < 1 || options.months > 120)
+  ) {
+    throw new InvalidDateRangeError("months must be an integer between 1 and 120");
+  }
+
+  const rawRows = db
+    .prepare(
+      `
+    SELECT
+      strftime('%Y-%m', t.posted_at) AS month,
+      c.name AS categoryName,
+      SUM(t.amount_cents) AS totalCents
+    FROM transactions t
+    LEFT JOIN categories c ON c.id = t.category_id
+    WHERE t.is_transfer = 0
+    GROUP BY month, c.name
+    ORDER BY month ASC
+  `,
+    )
+    .all() as unknown as {
+    month: string;
+    categoryName: string | null;
+    totalCents: number;
+  }[];
+
+  const allMonths: string[] = [];
+  for (const row of rawRows) {
+    if (allMonths[allMonths.length - 1] !== row.month) {
+      allMonths.push(row.month);
+    }
+  }
+
+  const months =
+    options.months !== undefined ? allMonths.slice(-options.months) : allMonths;
+  const monthCount = months.length;
+  const monthIndex = new Map<string, number>(months.map((m, idx) => [m, idx]));
+
+  const byCategory = new Map<
+    string,
+    { categoryName: string | null; monthlyCents: number[]; totalCents: number }
+  >();
+
+  for (const row of rawRows) {
+    const idx = monthIndex.get(row.month);
+    if (idx === undefined) {
+      continue;
+    }
+    const key = row.categoryName === null ? "\0uncat" : `cat:${row.categoryName}`;
+    let entry = byCategory.get(key);
+    if (!entry) {
+      entry = {
+        categoryName: row.categoryName,
+        monthlyCents: new Array<number>(monthCount).fill(0),
+        totalCents: 0,
+      };
+      byCategory.set(key, entry);
+    }
+    entry.monthlyCents[idx] += row.totalCents;
+    entry.totalCents += row.totalCents;
+  }
+
+  const incomeRows: IncomeExpenseMatrixRow[] = [];
+  const expenseRows: IncomeExpenseMatrixRow[] = [];
+
+  for (const entry of byCategory.values()) {
+    const matrixRow: IncomeExpenseMatrixRow = {
+      categoryName: entry.categoryName,
+      monthlyCents: entry.monthlyCents,
+      totalCents: entry.totalCents,
+      averageCents: roundAverage(entry.totalCents, monthCount),
+    };
+    if (entry.totalCents > 0) {
+      incomeRows.push(matrixRow);
+    } else {
+      expenseRows.push(matrixRow);
+    }
+  }
+
+  incomeRows.sort(
+    (a, b) =>
+      b.totalCents - a.totalCents ||
+      (a.categoryName ?? "").localeCompare(b.categoryName ?? ""),
+  );
+  expenseRows.sort(
+    (a, b) =>
+      a.totalCents - b.totalCents ||
+      (a.categoryName ?? "").localeCompare(b.categoryName ?? ""),
+  );
+
+  const incomeSubtotalByMonth = sumColumn(incomeRows, monthCount);
+  const expenseSubtotalByMonth = sumColumn(expenseRows, monthCount);
+  const netByMonth = incomeSubtotalByMonth.map(
+    (inc, i) => inc + expenseSubtotalByMonth[i],
+  );
+
+  const incomeTotalCents = incomeSubtotalByMonth.reduce((a, b) => a + b, 0);
+  const expenseTotalCents = expenseSubtotalByMonth.reduce((a, b) => a + b, 0);
+  const netTotalCents = incomeTotalCents + expenseTotalCents;
+
+  return {
+    months,
+    incomeRows,
+    expenseRows,
+    incomeSubtotalByMonth,
+    incomeTotalCents,
+    incomeAverageCents: roundAverage(incomeTotalCents, monthCount),
+    expenseSubtotalByMonth,
+    expenseTotalCents,
+    expenseAverageCents: roundAverage(expenseTotalCents, monthCount),
+    netByMonth,
+    netTotalCents,
+    netAverageCents: roundAverage(netTotalCents, monthCount),
+  };
 }
 
 export function monthlyIncomeExpenseSeries(db: AntibudgetDb): MonthlyCashflowRow[] {

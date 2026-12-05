@@ -74,6 +74,23 @@
       <h3>Flow (selected period)</h3>
       <svg id="sankey" class="sankey" viewBox="0 0 400 220" aria-label="Income to expense categories"></svg>
     </section>
+    <section>
+      <h2>Income vs. Expense</h2>
+      <div class="range-controls">
+        <div class="range-presets" role="group" aria-label="Income vs. Expense window">
+          <button type="button" class="matrix-btn" data-matrix-months="6" aria-pressed="false">Last 6 months</button>
+          <button type="button" class="matrix-btn" data-matrix-months="12" aria-pressed="true">Last 12 months</button>
+          <button type="button" class="matrix-btn" data-matrix-months="all" aria-pressed="false">All months</button>
+        </div>
+        <span id="matrix-summary" class="status"></span>
+      </div>
+      <div class="table-scroll">
+        <table id="income-expense-table">
+          <thead id="income-expense-head"></thead>
+          <tbody id="income-expense-body"></tbody>
+        </table>
+      </div>
+    </section>
     <script type="module" src="/reflection.js"></script>
   </body>
 </html>

@@ -25,6 +25,7 @@ import {
 import { ingestOfxPaths } from "../src/ingest.js";
 import {
   categoryBreakdown,
+  incomeExpenseCategoryMatrix,
   InvalidDateRangeError,
   listCategoryTransactions,
 } from "../src/reports.js";
@@ -471,6 +472,126 @@ test("HTTP breakdown, drill-down, validation, and /reflection UI markup", async 
     assert.match(html, /id="range-to"/);
     assert.match(html, /% Spend/);
     assert.match(html, /id="drilldown-panel"/);
+    assert.match(html, /id="income-expense-table"/);
+    assert.match(html, /data-matrix-months="6"/);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      started.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+});
+
+test("incomeExpenseCategoryMatrix groups income/expenses by month, computes totals/averages, windows months, and excludes transfers", () => {
+  const paths = setupMultiMonthBreakdownHome();
+  const db = openDatabase(paths.dbPath);
+  try {
+    // All months: 2025-12, 2026-01, 2026-02, 2026-03 (4 months)
+    const full = incomeExpenseCategoryMatrix(db);
+    assert.deepEqual(full.months, ["2025-12", "2026-01", "2026-02", "2026-03"]);
+    assert.deepEqual(full.incomeRows, [
+      {
+        categoryName: "Salary",
+        monthlyCents: [0, 300_000, 0, 0],
+        totalCents: 300_000,
+        averageCents: 75_000,
+      },
+    ]);
+    assert.deepEqual(full.expenseRows, [
+      {
+        categoryName: "Groceries",
+        monthlyCents: [-10_000, -6_000, -5_000, 0],
+        totalCents: -21_000,
+        averageCents: -5_250,
+      },
+      {
+        categoryName: "Dining",
+        monthlyCents: [0, -3_000, 0, -2_000],
+        totalCents: -5_000,
+        averageCents: -1_250,
+      },
+      {
+        categoryName: null,
+        monthlyCents: [0, -1_000, 0, 0],
+        totalCents: -1_000,
+        averageCents: -250,
+      },
+    ]);
+    assert.equal(
+      full.expenseRows.some((r) => r.categoryName === "Transfers"),
+      false,
+    );
+    assert.deepEqual(full.incomeSubtotalByMonth, [0, 300_000, 0, 0]);
+    assert.equal(full.incomeTotalCents, 300_000);
+    assert.equal(full.incomeAverageCents, 75_000);
+    assert.deepEqual(full.expenseSubtotalByMonth, [-10_000, -10_000, -5_000, -2_000]);
+    assert.equal(full.expenseTotalCents, -27_000);
+    assert.equal(full.expenseAverageCents, -6_750);
+    assert.deepEqual(full.netByMonth, [-10_000, 290_000, -5_000, -2_000]);
+    assert.equal(full.netTotalCents, 273_000);
+    assert.equal(full.netAverageCents, 68_250);
+
+    // Windowed to last 2 months (2026-02, 2026-03): omits Salary and (uncategorized) which had 0 tx in window
+    const lastTwo = incomeExpenseCategoryMatrix(db, { months: 2 });
+    assert.deepEqual(lastTwo.months, ["2026-02", "2026-03"]);
+    assert.deepEqual(lastTwo.incomeRows, []);
+    assert.deepEqual(lastTwo.expenseRows, [
+      {
+        categoryName: "Groceries",
+        monthlyCents: [-5_000, 0],
+        totalCents: -5_000,
+        averageCents: -2_500,
+      },
+      {
+        categoryName: "Dining",
+        monthlyCents: [0, -2_000],
+        totalCents: -2_000,
+        averageCents: -1_000,
+      },
+    ]);
+    assert.deepEqual(lastTwo.netByMonth, [-5_000, -2_000]);
+    assert.equal(lastTwo.netTotalCents, -7_000);
+    assert.equal(lastTwo.netAverageCents, -3_500);
+
+    for (const badMonths of [0, -1, 1.5, 121]) {
+      assert.throws(
+        () => incomeExpenseCategoryMatrix(db, { months: badMonths }),
+        InvalidDateRangeError,
+      );
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("GET /api/reports/income-expense supports all, windowed months, and 400 validation", async () => {
+  const paths = setupMultiMonthBreakdownHome();
+  const started = await startAntibudgetServer({ home: paths.home, port: 0 });
+  try {
+    const allRes = await fetch(`${started.url}/api/reports/income-expense?months=all`);
+    assert.equal(allRes.status, 200);
+    const allBody = (await allRes.json()) as {
+      months: string[];
+      incomeTotalCents: number;
+      expenseTotalCents: number;
+      netTotalCents: number;
+    };
+    assert.deepEqual(allBody.months, ["2025-12", "2026-01", "2026-02", "2026-03"]);
+    assert.equal(allBody.incomeTotalCents, 300_000);
+    assert.equal(allBody.expenseTotalCents, -27_000);
+    assert.equal(allBody.netTotalCents, 273_000);
+
+    const winRes = await fetch(`${started.url}/api/reports/income-expense?months=2`);
+    assert.equal(winRes.status, 200);
+    const winBody = (await winRes.json()) as { months: string[]; netTotalCents: number };
+    assert.deepEqual(winBody.months, ["2026-02", "2026-03"]);
+    assert.equal(winBody.netTotalCents, -7_000);
+
+    for (const badQuery of ["0", "-2", "abc", "121"]) {
+      const badRes = await fetch(
+        `${started.url}/api/reports/income-expense?months=${encodeURIComponent(badQuery)}`,
+      );
+      assert.equal(badRes.status, 400);
+    }
   } finally {
     await new Promise<void>((resolve, reject) => {
       started.server.close((err) => (err ? reject(err) : resolve()));
