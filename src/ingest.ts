@@ -259,12 +259,27 @@ function resolveIngestFiles(
   return [resolved];
 }
 
+function mergeSnapshotDelta(
+  target: Map<string, AccountBalanceSnapshotDelta>,
+  delta: AccountBalanceSnapshotDelta,
+): void {
+  const deltaKey = `${delta.acctId}\0${delta.asOf}`;
+  const existing = target.get(deltaKey);
+  if (existing) {
+    existing.afterCents = delta.afterCents;
+  } else {
+    target.set(deltaKey, delta);
+  }
+}
+
 function ingestParsedStatements(
   db: AntibudgetDb,
   statements: ParsedOfxStatement[],
   insertedKeys: TransactionKey[],
   snapshotDeltas: Map<string, AccountBalanceSnapshotDelta>,
 ): void {
+  const fileInsertedKeys: TransactionKey[] = [];
+  const fileDeltas = new Map<string, AccountBalanceSnapshotDelta>();
   runInTransaction(db, () => {
     for (const parsed of statements) {
       const account = upsertAccount(db, parsed.account.acctId, null);
@@ -279,7 +294,7 @@ function ingestParsedStatements(
           memo: tx.memo,
         });
         if (inserted) {
-          insertedKeys.push({ accountId: account.id, fitid: tx.fitid });
+          fileInsertedKeys.push({ accountId: account.id, fitid: tx.fitid });
         }
       }
 
@@ -304,18 +319,12 @@ function ingestParsedStatements(
             parsed.account.ledgerBalanceCents,
             asOf,
           );
-          const deltaKey = `${parsed.account.acctId}\0${asOf}`;
-          const existingDelta = snapshotDeltas.get(deltaKey);
-          if (existingDelta) {
-            existingDelta.afterCents = parsed.account.ledgerBalanceCents;
-          } else {
-            snapshotDeltas.set(deltaKey, {
-              acctId: parsed.account.acctId,
-              asOf,
-              beforeCents,
-              afterCents: parsed.account.ledgerBalanceCents,
-            });
-          }
+          mergeSnapshotDelta(fileDeltas, {
+            acctId: parsed.account.acctId,
+            asOf,
+            beforeCents,
+            afterCents: parsed.account.ledgerBalanceCents,
+          });
           syncAccountLedgerBalanceFromSnapshots(db, account.id);
         } else {
           // Only update ledger_balance_cents when no dated snapshot exists; avoid synthesizing wall-clock history.
@@ -327,6 +336,10 @@ function ingestParsedStatements(
       }
     }
   });
+  insertedKeys.push(...fileInsertedKeys);
+  for (const delta of fileDeltas.values()) {
+    mergeSnapshotDelta(snapshotDeltas, delta);
+  }
 }
 
 function archiveFile(filePath: string, archiveDir: string): void {

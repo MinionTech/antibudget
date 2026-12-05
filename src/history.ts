@@ -148,19 +148,36 @@ function applyIngestCategoryChanges(
   }
 }
 
+function syncAllRestoredAccountsFromSnapshots(
+  db: AntibudgetDb,
+  payload: IngestHistoryPayload,
+): void {
+  const seen = new Set<string>();
+  for (const snap of payload.accountBalancesAfter ?? []) {
+    seen.add(snap.acctId);
+  }
+  for (const snap of payload.accountBalancesBefore ?? []) {
+    seen.add(snap.acctId);
+  }
+  for (const delta of payload.balanceSnapshotChanges ?? []) {
+    seen.add(delta.acctId);
+  }
+  for (const acctId of seen) {
+    const acct = getAccountByAcctId(db, acctId);
+    if (acct) {
+      syncAccountLedgerBalanceFromSnapshots(db, acct.id);
+    }
+  }
+}
+
 function applyIngestForward(db: AntibudgetDb, payload: IngestHistoryPayload): void {
   syncAccountsForIngestRedo(db, payload.accountBalancesAfter ?? []);
   if (payload.balanceSnapshotChanges !== undefined) {
     applyAccountBalanceSnapshotDeltas(db, payload.balanceSnapshotChanges, "forward");
-    for (const delta of payload.balanceSnapshotChanges) {
-      const acct = getAccountByAcctId(db, delta.acctId);
-      if (acct) {
-        syncAccountLedgerBalanceFromSnapshots(db, acct.id);
-      }
-    }
   } else if (payload.balanceHistoryAfter !== undefined) {
     replaceAccountBalanceHistory(db, payload.balanceHistoryAfter);
   }
+  syncAllRestoredAccountsFromSnapshots(db, payload);
   for (const row of payload.rows) {
     insertTransactionFromHistory(db, row);
   }
@@ -181,15 +198,10 @@ function applyIngestBackward(db: AntibudgetDb, payload: IngestHistoryPayload): v
   );
   if (payload.balanceSnapshotChanges !== undefined) {
     applyAccountBalanceSnapshotDeltas(db, payload.balanceSnapshotChanges, "backward");
-    for (const delta of payload.balanceSnapshotChanges) {
-      const acct = getAccountByAcctId(db, delta.acctId);
-      if (acct) {
-        syncAccountLedgerBalanceFromSnapshots(db, acct.id);
-      }
-    }
   } else if (payload.balanceHistoryBefore !== undefined) {
     replaceAccountBalanceHistory(db, payload.balanceHistoryBefore);
   }
+  syncAllRestoredAccountsFromSnapshots(db, payload);
 }
 
 function accountSnapshotMap(
