@@ -1,5 +1,7 @@
 import {
+  applyAccountBalanceSnapshotDeltas,
   deleteTransactionsByKeys,
+  getAccountByAcctId,
   getTransactionClassification,
   insertTransactionFromHistory,
   listAccountBalanceSnapshots,
@@ -8,8 +10,10 @@ import {
   restoreTransactionClassification,
   runInTransaction,
   setAccountLedgerBalance,
+  syncAccountLedgerBalanceFromSnapshots,
   type AccountBalanceHistoryEntry,
   type AccountBalanceSnapshot,
+  type AccountBalanceSnapshotDelta,
   type AntibudgetDb,
   type StoredTransactionRow,
   type TransactionClassification,
@@ -32,6 +36,7 @@ export interface IngestHistoryPayload {
   rows: IngestHistoryRow[];
   accountBalancesBefore: AccountBalanceSnapshot[];
   accountBalancesAfter: AccountBalanceSnapshot[];
+  balanceSnapshotChanges?: AccountBalanceSnapshotDelta[];
   balanceHistoryBefore?: AccountBalanceHistoryEntry[];
   balanceHistoryAfter?: AccountBalanceHistoryEntry[];
   categoryChanges?: IngestCategoryChange[];
@@ -145,7 +150,15 @@ function applyIngestCategoryChanges(
 
 function applyIngestForward(db: AntibudgetDb, payload: IngestHistoryPayload): void {
   syncAccountsForIngestRedo(db, payload.accountBalancesAfter ?? []);
-  if (payload.balanceHistoryAfter !== undefined) {
+  if (payload.balanceSnapshotChanges !== undefined) {
+    applyAccountBalanceSnapshotDeltas(db, payload.balanceSnapshotChanges, "forward");
+    for (const delta of payload.balanceSnapshotChanges) {
+      const acct = getAccountByAcctId(db, delta.acctId);
+      if (acct) {
+        syncAccountLedgerBalanceFromSnapshots(db, acct.id);
+      }
+    }
+  } else if (payload.balanceHistoryAfter !== undefined) {
     replaceAccountBalanceHistory(db, payload.balanceHistoryAfter);
   }
   for (const row of payload.rows) {
@@ -166,7 +179,15 @@ function applyIngestBackward(db: AntibudgetDb, payload: IngestHistoryPayload): v
     payload.accountBalancesBefore ?? [],
     payload.accountBalancesAfter ?? [],
   );
-  if (payload.balanceHistoryBefore !== undefined) {
+  if (payload.balanceSnapshotChanges !== undefined) {
+    applyAccountBalanceSnapshotDeltas(db, payload.balanceSnapshotChanges, "backward");
+    for (const delta of payload.balanceSnapshotChanges) {
+      const acct = getAccountByAcctId(db, delta.acctId);
+      if (acct) {
+        syncAccountLedgerBalanceFromSnapshots(db, acct.id);
+      }
+    }
+  } else if (payload.balanceHistoryBefore !== undefined) {
     replaceAccountBalanceHistory(db, payload.balanceHistoryBefore);
   }
 }
@@ -238,22 +259,24 @@ export function recordIngestHistory(
   accountBalancesBefore: AccountBalanceSnapshot[],
   accountBalancesAfter: AccountBalanceSnapshot[],
   categoryChanges: IngestCategoryChange[] = [],
-  balanceHistoryBefore?: AccountBalanceHistoryEntry[],
-  balanceHistoryAfter?: AccountBalanceHistoryEntry[],
+  balanceSnapshotChanges: AccountBalanceSnapshotDelta[] = [],
 ): void {
   const unchangedBalances =
     JSON.stringify(accountBalancesBefore) === JSON.stringify(accountBalancesAfter);
-  const unchangedHistory =
-    JSON.stringify(balanceHistoryBefore ?? []) === JSON.stringify(balanceHistoryAfter ?? []);
-  if (rows.length === 0 && unchangedBalances && unchangedHistory && categoryChanges.length === 0) {
+  const changedSnapshots = balanceSnapshotChanges.filter((d) => d.beforeCents !== d.afterCents);
+  if (
+    rows.length === 0 &&
+    unchangedBalances &&
+    changedSnapshots.length === 0 &&
+    categoryChanges.length === 0
+  ) {
     return;
   }
   appendEvent(db, "ingest", {
     rows,
     accountBalancesBefore,
     accountBalancesAfter,
-    ...(balanceHistoryBefore !== undefined ? { balanceHistoryBefore } : {}),
-    ...(balanceHistoryAfter !== undefined ? { balanceHistoryAfter } : {}),
+    ...(changedSnapshots.length > 0 ? { balanceSnapshotChanges: changedSnapshots } : {}),
     categoryChanges,
   } satisfies IngestHistoryPayload);
 }

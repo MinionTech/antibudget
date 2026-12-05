@@ -123,9 +123,10 @@ export function monthlyNetWorthSeries(db: AntibudgetDb): NetWorthHistoryPoint[] 
 
   for (const row of rows) {
     const month = row.asOf.slice(0, 7);
-    if (month !== currentMonth) {
+    const targetOrd = monthOrdinal(month);
+    while (monthOrdinal(currentMonth) < targetOrd) {
       flushMonth(currentMonth);
-      currentMonth = month;
+      currentMonth = addCalendarMonths(currentMonth, 1);
     }
     latestByAcct.set(row.acctId, row);
   }

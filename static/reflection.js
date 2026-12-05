@@ -592,8 +592,13 @@ async function saveAccountName(acctId, name) {
   return res.json();
 }
 
+let netWorthSeq = 0;
+const accountDraftNames = new Map();
+
 async function refreshNetWorthViews() {
+  const seq = ++netWorthSeq;
   const netWorth = await loadNetWorth();
+  if (seq !== netWorthSeq) return;
   renderCards(netWorth);
   renderAccountBalances(netWorth);
   renderNetWorthHistory(netWorth.history || []);
@@ -624,10 +629,20 @@ function renderAccountBalances(netWorth) {
     const input = document.createElement("input");
     input.type = "text";
     input.className = "account-name-input";
-    input.value = acct.name || "";
+    const persistedName = acct.name || "";
+    input.value = accountDraftNames.has(acct.acctId)
+      ? accountDraftNames.get(acct.acctId)
+      : persistedName;
     input.placeholder = acct.acctId;
     input.maxLength = 100;
     input.setAttribute("aria-label", `Friendly name for ${acct.acctId}`);
+    input.addEventListener("input", () => {
+      if (input.value === persistedName) {
+        accountDraftNames.delete(acct.acctId);
+      } else {
+        accountDraftNames.set(acct.acctId, input.value);
+      }
+    });
     const saveBtn = document.createElement("button");
     saveBtn.type = "submit";
     saveBtn.textContent = "Save";
@@ -636,6 +651,7 @@ function renderAccountBalances(netWorth) {
       saveBtn.disabled = true;
       try {
         await saveAccountName(acct.acctId, input.value.trim() || null);
+        accountDraftNames.delete(acct.acctId);
         await refreshNetWorthViews();
       } catch (err) {
         window.alert(String(err));

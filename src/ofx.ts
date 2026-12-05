@@ -142,7 +142,7 @@ function parseStatementBlock(block: string, xmlLike: boolean): ParsedOfxStatemen
   let ledgerBalanceAsOf: string | null = null;
   const dtAsOf = extractNestedTag(block, "LEDGERBAL", "DTASOF", xmlLike);
   if (dtAsOf) {
-    ledgerBalanceAsOf = ofxDateToIso(dtAsOf);
+    ledgerBalanceAsOf = ofxDateToIsoMillis(dtAsOf);
   }
 
   const transactions: ParsedOfxTransaction[] = [];
@@ -386,11 +386,10 @@ function decimalStringToCents(normalized: string, negative: boolean, raw: string
   return Number(signed);
 }
 
-/** Parse an OFX DTPOSTED timestamp (with optional fractional seconds and `[offset:TZ]` suffix) into ISO-8601 UTC. */
-export function ofxDateToIso(dtPosted: string): string {
+function parseOfxDateUtcMs(dtPosted: string): number {
   const trimmed = dtPosted.trim();
   const match =
-    /^(\d{4})(\d{2})(\d{2})(?:(\d{2})(?:(\d{2})(?:(\d{2})(?:\.\d+)?)?)?)?(?:\[([^\]]+)\])?$/.exec(
+    /^(\d{4})(\d{2})(\d{2})(?:(\d{2})(?:(\d{2})(?:(\d{2})(?:\.(\d+))?)?)?)?(?:\[([^\]]+)\])?$/.exec(
       trimmed,
     );
   if (!match) {
@@ -403,12 +402,13 @@ export function ofxDateToIso(dtPosted: string): string {
   const hour = match[4] ? Number.parseInt(match[4], 10) : 0;
   const minute = match[5] ? Number.parseInt(match[5], 10) : 0;
   const second = match[6] ? Number.parseInt(match[6], 10) : 0;
+  const millis = match[7] ? Number.parseInt((match[7] + "000").slice(0, 3), 10) : 0;
 
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
     throw new Error(`Invalid DTPOSTED: ${dtPosted}`);
   }
 
-  const baseDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const baseDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millis));
   if (
     baseDate.getUTCFullYear() !== year ||
     baseDate.getUTCMonth() !== month - 1 ||
@@ -417,9 +417,18 @@ export function ofxDateToIso(dtPosted: string): string {
     throw new Error(`Invalid DTPOSTED: ${dtPosted}`);
   }
 
-  const offsetMinutes = match[7] !== undefined ? parseOfxTimezoneOffsetMinutes(match[7], dtPosted) : 0;
-  const utcMs = baseDate.getTime() - offsetMinutes * 60_000;
-  return new Date(utcMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const offsetMinutes = match[8] !== undefined ? parseOfxTimezoneOffsetMinutes(match[8], dtPosted) : 0;
+  return baseDate.getTime() - offsetMinutes * 60_000;
+}
+
+/** Parse an OFX DTPOSTED timestamp (with optional fractional seconds and `[offset:TZ]` suffix) into ISO-8601 UTC. */
+export function ofxDateToIso(dtPosted: string): string {
+  return new Date(parseOfxDateUtcMs(dtPosted)).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** Parse an OFX timestamp into canonical fixed-width millisecond ISO-8601 UTC (`...SSSZ`). */
+export function ofxDateToIsoMillis(dtValue: string): string {
+  return new Date(parseOfxDateUtcMs(dtValue)).toISOString();
 }
 
 function parseOfxTimezoneOffsetMinutes(tzSpec: string, rawDtPosted: string): number {

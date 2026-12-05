@@ -8,15 +8,16 @@ import { resolvePaths, type AntibudgetPaths } from "./config.js";
 import {
   countTransactions,
   insertTransactionIgnore,
-  listAccountBalanceHistory,
   listAccountBalanceSnapshots,
   loadStoredTransactionRows,
   openDatabase,
   runInTransaction,
+  setAccountLedgerBalance,
   syncAccountLedgerBalanceFromSnapshots,
   transactionKeyString,
   upsertAccount,
   upsertAccountBalanceSnapshot,
+  type AccountBalanceSnapshotDelta,
   type AntibudgetDb,
   type TransactionKey,
 } from "./db.js";
@@ -154,7 +155,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
     let transactionsSkipped = 0;
     const recordHistory = options.recordHistory !== false;
     const accountBalancesBefore = recordHistory ? listAccountBalanceSnapshots(db) : null;
-    const balanceHistoryBefore = recordHistory ? listAccountBalanceHistory(db) : null;
+    const snapshotDeltas = new Map<string, AccountBalanceSnapshotDelta>();
     const insertedKeys: TransactionKey[] = [];
     let ingestError: unknown;
     let historyError: unknown;
@@ -165,7 +166,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
       for (const filePath of files) {
         const statements = parseOfxFileStatements(filePath);
         const before = countTransactions(db);
-        ingestParsedStatements(db, statements, insertedKeys);
+        ingestParsedStatements(db, statements, insertedKeys, snapshotDeltas);
         const after = countTransactions(db);
         const inserted = after - before;
         transactionsInserted += inserted;
@@ -186,7 +187,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
         try {
           const rows = loadStoredTransactionRows(db, insertedKeys);
           const accountBalancesAfter = listAccountBalanceSnapshots(db);
-          const balanceHistoryAfter = listAccountBalanceHistory(db);
+          const balanceSnapshotChanges = [...snapshotDeltas.values()];
           const excludeKeys = new Set(
             insertedKeys.map((key) => transactionKeyString(key.accountId, key.fitid)),
           );
@@ -200,8 +201,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
               accountBalancesBefore,
               accountBalancesAfter,
               categoryChanges,
-              balanceHistoryBefore ?? undefined,
-              balanceHistoryAfter,
+              balanceSnapshotChanges,
             );
           });
         } catch (error) {
@@ -263,6 +263,7 @@ function ingestParsedStatements(
   db: AntibudgetDb,
   statements: ParsedOfxStatement[],
   insertedKeys: TransactionKey[],
+  snapshotDeltas: Map<string, AccountBalanceSnapshotDelta>,
 ): void {
   runInTransaction(db, () => {
     for (const parsed of statements) {
@@ -285,18 +286,44 @@ function ingestParsedStatements(
       if (parsed.account.ledgerBalanceCents !== null) {
         let asOf = parsed.account.ledgerBalanceAsOf;
         if (!asOf && parsed.transactions.length > 0) {
-          asOf = parsed.transactions.reduce(
-            (latest, tx) => (tx.postedAt > latest ? tx.postedAt : latest),
-            parsed.transactions[0].postedAt,
-          );
+          let latestMs: number | null = null;
+          for (const tx of parsed.transactions) {
+            const ms = Date.parse(tx.postedAt);
+            if (Number.isFinite(ms) && (latestMs === null || ms > latestMs)) {
+              latestMs = ms;
+            }
+          }
+          if (latestMs !== null) {
+            asOf = new Date(latestMs).toISOString();
+          }
         }
-        upsertAccountBalanceSnapshot(
-          db,
-          account.id,
-          parsed.account.ledgerBalanceCents,
-          asOf ?? new Date().toISOString(),
-        );
-        syncAccountLedgerBalanceFromSnapshots(db, account.id);
+        if (asOf !== null) {
+          const beforeCents = upsertAccountBalanceSnapshot(
+            db,
+            account.id,
+            parsed.account.ledgerBalanceCents,
+            asOf,
+          );
+          const deltaKey = `${parsed.account.acctId}\0${asOf}`;
+          const existingDelta = snapshotDeltas.get(deltaKey);
+          if (existingDelta) {
+            existingDelta.afterCents = parsed.account.ledgerBalanceCents;
+          } else {
+            snapshotDeltas.set(deltaKey, {
+              acctId: parsed.account.acctId,
+              asOf,
+              beforeCents,
+              afterCents: parsed.account.ledgerBalanceCents,
+            });
+          }
+          syncAccountLedgerBalanceFromSnapshots(db, account.id);
+        } else {
+          // Only update ledger_balance_cents when no dated snapshot exists; avoid synthesizing wall-clock history.
+          const hasSnapshot = syncAccountLedgerBalanceFromSnapshots(db, account.id);
+          if (!hasSnapshot) {
+            setAccountLedgerBalance(db, parsed.account.acctId, parsed.account.ledgerBalanceCents);
+          }
+        }
       }
     }
   });

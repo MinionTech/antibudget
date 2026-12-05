@@ -267,23 +267,42 @@ test("undo and redo ingest restore multi-snapshot account_balance_snapshots hist
     const db = openDatabase(paths.dbPath);
     try {
       assert.deepEqual(listAccountBalanceHistory(db), [
-        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00Z" },
-        { acctId: "snap-chk", balanceCents: 80_000, asOf: "2026-02-28T00:00:00Z" },
+        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 80_000, asOf: "2026-02-28T00:00:00.000Z" },
+      ]);
+
+      // Unrecorded ingest must be preserved when undoing earlier recorded ingests
+      const marPath = path.join(paths.inbox, "mar.ofx");
+      fs.writeFileSync(
+        marPath,
+        [
+          "OFXHEADER:100",
+          "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+          "<BANKACCTFROM><ACCTID>snap-chk</ACCTID></BANKACCTFROM>",
+          "<BANKTRANLIST></BANKTRANLIST>",
+          "<LEDGERBAL><BALAMT>950.00<DTASOF>20260331</LEDGERBAL>",
+          "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        ].join("\n"),
+      );
+      ingestOfxPaths({ paths, db, recordHistory: false });
+
+      undoLedgerMutation(db);
+      assert.deepEqual(listAccountBalanceHistory(db), [
+        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 95_000, asOf: "2026-03-31T00:00:00.000Z" },
       ]);
 
       undoLedgerMutation(db);
       assert.deepEqual(listAccountBalanceHistory(db), [
-        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00Z" },
+        { acctId: "snap-chk", balanceCents: 95_000, asOf: "2026-03-31T00:00:00.000Z" },
       ]);
-
-      undoLedgerMutation(db);
-      assert.deepEqual(listAccountBalanceHistory(db), []);
 
       redoLedgerMutation(db);
       redoLedgerMutation(db);
       assert.deepEqual(listAccountBalanceHistory(db), [
-        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00Z" },
-        { acctId: "snap-chk", balanceCents: 80_000, asOf: "2026-02-28T00:00:00Z" },
+        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 80_000, asOf: "2026-02-28T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 95_000, asOf: "2026-03-31T00:00:00.000Z" },
       ]);
     } finally {
       db.close();

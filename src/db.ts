@@ -62,6 +62,7 @@ export type AntibudgetDb = DatabaseSync;
 
 export function openDatabase(dbPath: string): AntibudgetDb {
   const db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = DELETE;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA_SQL);
@@ -188,12 +189,24 @@ export interface AccountBalanceHistoryEntry {
   asOf: string;
 }
 
+export interface AccountBalanceSnapshotDelta {
+  acctId: string;
+  asOf: string;
+  beforeCents: number | null;
+  afterCents: number | null;
+}
+
 export function upsertAccountBalanceSnapshot(
   db: AntibudgetDb,
   accountId: number,
   balanceCents: number,
   asOf: string,
-): void {
+): number | null {
+  const existing = db
+    .prepare(
+      "SELECT balance_cents AS balanceCents FROM account_balance_snapshots WHERE account_id = ? AND as_of = ?",
+    )
+    .get(accountId, asOf) as unknown as { balanceCents: number } | undefined;
   db.prepare(
     `
     INSERT INTO account_balance_snapshots (account_id, balance_cents, as_of)
@@ -201,13 +214,14 @@ export function upsertAccountBalanceSnapshot(
     ON CONFLICT(account_id, as_of) DO UPDATE SET balance_cents = excluded.balance_cents
   `,
   ).run(accountId, balanceCents, asOf);
+  return existing?.balanceCents ?? null;
 }
 
-/** Sync accounts.ledger_balance_cents to the latest stored snapshot for the account. */
+/** Sync accounts.ledger_balance_cents to the latest stored snapshot for the account; returns true if a snapshot existed. */
 export function syncAccountLedgerBalanceFromSnapshots(
   db: AntibudgetDb,
   accountId: number,
-): void {
+): boolean {
   const latest = db
     .prepare(
       `
@@ -219,11 +233,44 @@ export function syncAccountLedgerBalanceFromSnapshots(
   `,
     )
     .get(accountId) as unknown as { balanceCents: number } | undefined;
-  if (latest) {
-    db.prepare("UPDATE accounts SET ledger_balance_cents = ? WHERE id = ?").run(
-      latest.balanceCents,
-      accountId,
-    );
+  if (!latest) {
+    return false;
+  }
+  db.prepare("UPDATE accounts SET ledger_balance_cents = ? WHERE id = ?").run(
+    latest.balanceCents,
+    accountId,
+  );
+  return true;
+}
+
+export function applyAccountBalanceSnapshotDeltas(
+  db: AntibudgetDb,
+  deltas: AccountBalanceSnapshotDelta[],
+  direction: "backward" | "forward",
+): void {
+  const findAcct = db.prepare("SELECT id FROM accounts WHERE acct_id = ?");
+  const delStmt = db.prepare(
+    "DELETE FROM account_balance_snapshots WHERE account_id = ? AND as_of = ?",
+  );
+  const upsertStmt = db.prepare(
+    `
+    INSERT INTO account_balance_snapshots (account_id, balance_cents, as_of)
+    VALUES (?, ?, ?)
+    ON CONFLICT(account_id, as_of) DO UPDATE SET balance_cents = excluded.balance_cents
+  `,
+  );
+  const items = direction === "backward" ? [...deltas].reverse() : deltas;
+  for (const delta of items) {
+    const acct = findAcct.get(delta.acctId) as unknown as { id: number } | undefined;
+    if (!acct) {
+      continue;
+    }
+    const target = direction === "backward" ? delta.beforeCents : delta.afterCents;
+    if (target === null) {
+      delStmt.run(acct.id, delta.asOf);
+    } else {
+      upsertStmt.run(acct.id, target, delta.asOf);
+    }
   }
 }
 

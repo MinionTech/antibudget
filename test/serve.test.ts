@@ -655,10 +655,9 @@ test("GET /api/reports/net-worth and PUT /api/accounts/name return account balan
     try {
       const chk = upsertAccount(db, "chk-01", 150_000);
       const sav = upsertAccount(db, "sav-01", 500_000);
-      upsertAccountBalanceSnapshot(db, chk.id, 100_000, "2026-01-31T00:00:00Z");
-      upsertAccountBalanceSnapshot(db, sav.id, 400_000, "2026-02-15T00:00:00Z");
-      upsertAccountBalanceSnapshot(db, chk.id, 150_000, "2026-03-01T00:00:00Z");
-      upsertAccountBalanceSnapshot(db, sav.id, 500_000, "2026-03-10T00:00:00Z");
+      upsertAccountBalanceSnapshot(db, chk.id, 100_000, "2026-01-31T00:00:00.000Z");
+      upsertAccountBalanceSnapshot(db, sav.id, 500_000, "2026-03-10T00:00:00.000Z");
+      upsertAccountBalanceSnapshot(db, chk.id, 150_000, "2026-03-01T00:00:00.000Z");
     } finally {
       db.close();
     }
@@ -687,13 +686,14 @@ test("GET /api/reports/net-worth and PUT /api/accounts/name return account balan
       assert.equal(nw.totalCents, 650_000);
       const chkRow = nw.accounts.find((a) => a.acctId === "chk-01");
       assert.equal(chkRow?.name, "Main Checking");
-      assert.equal(chkRow?.balanceAsOf, "2026-03-01T00:00:00Z");
+      assert.equal(chkRow?.balanceAsOf, "2026-03-01T00:00:00.000Z");
 
+      // Includes carried-forward gap month 2026-02 between 2026-01 and 2026-03
       assert.deepEqual(
         nw.history.map((p) => ({ month: p.month, totalCents: p.totalCents })),
         [
           { month: "2026-01", totalCents: 100_000 },
-          { month: "2026-02", totalCents: 500_000 },
+          { month: "2026-02", totalCents: 100_000 },
           { month: "2026-03", totalCents: 650_000 },
         ],
       );
