@@ -22,10 +22,33 @@ async function loadCashflow() {
   return res.json();
 }
 
-async function loadMonthly(month) {
-  const params = month ? `?month=${encodeURIComponent(month)}` : "";
-  const res = await fetch(`/api/reports/monthly${params}`);
-  if (!res.ok) throw new Error("monthly failed");
+async function loadBreakdown(from, to) {
+  const params = new URLSearchParams();
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  const qs = params.toString();
+  const res = await fetch(`/api/reports/breakdown${qs ? `?${qs}` : ""}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "breakdown failed");
+  }
+  return res.json();
+}
+
+async function loadCategoryTransactions(categoryName, from, to) {
+  const params = new URLSearchParams();
+  if (categoryName === null) {
+    params.set("uncategorized", "1");
+  } else {
+    params.set("category", categoryName);
+  }
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  const res = await fetch(`/api/reports/breakdown/transactions?${params.toString()}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "drill-down failed");
+  }
   return res.json();
 }
 
@@ -103,20 +126,173 @@ function renderCashflow(rows) {
   }
 }
 
-function renderMonthlyTable(rows) {
+let currentRange = { from: "", to: "" };
+let selectedCategoryKey;
+let anchorMonth = "";
+let drilldownSeq = 0;
+let breakdownSeq = 0;
+
+function categoryKey(categoryName) {
+  return categoryName === null ? "__uncategorized__" : `cat:${categoryName}`;
+}
+
+function categoryLabel(categoryName) {
+  return categoryName ?? "(uncategorized)";
+}
+
+function shiftMonth(yyyyMm, deltaMonths) {
+  const [yStr, mStr] = yyyyMm.split("-");
+  const total = Number.parseInt(yStr, 10) * 12 + (Number.parseInt(mStr, 10) - 1) + deltaMonths;
+  const year = Math.floor(total / 12);
+  const month = ((total % 12) + 12) % 12 + 1;
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}`;
+}
+
+function computePresetRange(preset) {
+  if (preset === "all") {
+    return { from: "", to: "" };
+  }
+  if (preset === "last-3-months") {
+    return { from: shiftMonth(anchorMonth, -2), to: anchorMonth };
+  }
+  if (preset === "ytd") {
+    const year = anchorMonth.slice(0, 4);
+    return { from: `${year}-01`, to: anchorMonth };
+  }
+  return { from: anchorMonth, to: anchorMonth };
+}
+
+function setActivePreset(activePreset) {
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    if (btn instanceof HTMLButtonElement) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.preset === activePreset));
+    }
+  }
+}
+
+function clearDrilldownPanel() {
+  const panel = document.getElementById("drilldown-panel");
+  if (panel) panel.hidden = true;
+  const tbody = document.getElementById("drilldown-body");
+  if (tbody) tbody.replaceChildren();
+}
+
+function hideDrilldown() {
+  ++drilldownSeq;
+  selectedCategoryKey = undefined;
+  clearDrilldownPanel();
+  for (const row of document.querySelectorAll("#monthly-body tr.selected-row")) {
+    row.classList.remove("selected-row");
+  }
+}
+
+function renderDrilldown(categoryName, transactions) {
+  const panel = document.getElementById("drilldown-panel");
+  const title = document.getElementById("drilldown-title");
+  const tbody = document.getElementById("drilldown-body");
+  if (!panel || !title || !tbody) return;
+
+  title.textContent = `${categoryLabel(categoryName)} (${transactions.length})`;
+  tbody.replaceChildren();
+
+  if (!transactions.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.textContent = "No matching transactions in this range.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  } else {
+    for (const tx of transactions) {
+      const tr = document.createElement("tr");
+      const dateTd = document.createElement("td");
+      dateTd.textContent = tx.postedAt.slice(0, 10);
+      const acctTd = document.createElement("td");
+      acctTd.textContent = tx.acctId;
+      const payeeTd = document.createElement("td");
+      payeeTd.textContent = tx.payee ?? "";
+      const memoTd = document.createElement("td");
+      memoTd.textContent = tx.memo ?? "";
+      const amtTd = document.createElement("td");
+      amtTd.className = amountClass(tx.amountCents);
+      amtTd.textContent = formatCents(tx.amountCents);
+      tr.append(dateTd, acctTd, payeeTd, memoTd, amtTd);
+      tbody.appendChild(tr);
+    }
+  }
+
+  panel.hidden = false;
+}
+
+async function openDrilldown(categoryName) {
+  const key = categoryKey(categoryName);
+  if (selectedCategoryKey === key) {
+    hideDrilldown();
+    return;
+  }
+  selectedCategoryKey = key;
+  for (const tr of document.querySelectorAll("#monthly-body tr")) {
+    if (tr instanceof HTMLTableRowElement) {
+      tr.classList.toggle("selected-row", tr.dataset.categoryKey === key);
+    }
+  }
+  const seq = ++drilldownSeq;
+  clearDrilldownPanel();
+  try {
+    const data = await loadCategoryTransactions(categoryName, currentRange.from, currentRange.to);
+    if (seq !== drilldownSeq) return;
+    renderDrilldown(categoryName, data.transactions);
+  } catch (err) {
+    if (seq === drilldownSeq) {
+      hideDrilldown();
+    }
+    throw err;
+  }
+}
+
+function renderBreakdownTable(rows) {
   const tbody = document.getElementById("monthly-body");
   if (!tbody) return;
   tbody.replaceChildren();
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.textContent = "No transactions in selected range.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
   for (const row of rows) {
     const tr = document.createElement("tr");
-    const cat = document.createElement("td");
-    cat.textContent = row.categoryName ?? "(uncategorized)";
-    const total = document.createElement("td");
-    total.className = amountClass(row.totalCents);
-    total.textContent = formatCents(row.totalCents);
-    const count = document.createElement("td");
-    count.textContent = String(row.transactionCount);
-    tr.append(cat, total, count);
+    const key = categoryKey(row.categoryName);
+    tr.dataset.categoryKey = key;
+    if (selectedCategoryKey === key) {
+      tr.classList.add("selected-row");
+    }
+
+    const catTd = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "category-btn";
+    btn.textContent = categoryLabel(row.categoryName);
+    btn.addEventListener("click", () => {
+      openDrilldown(row.categoryName).catch((err) => window.alert(String(err)));
+    });
+    catTd.appendChild(btn);
+
+    const totalTd = document.createElement("td");
+    totalTd.className = amountClass(row.totalCents);
+    totalTd.textContent = formatCents(row.totalCents);
+
+    const shareTd = document.createElement("td");
+    shareTd.textContent =
+      row.spendingSharePct === null ? "—" : `${row.spendingSharePct.toFixed(1)}%`;
+
+    const countTd = document.createElement("td");
+    countTd.textContent = String(row.transactionCount);
+
+    tr.append(catTd, totalTd, shareTd, countTd);
     tbody.appendChild(tr);
   }
 }
@@ -135,7 +311,7 @@ function renderSankey(rows) {
     const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
     t.setAttribute("x", "12");
     t.setAttribute("y", "24");
-    t.textContent = "No categorized flow for this month.";
+    t.textContent = "No categorized flow for this period.";
     svg.appendChild(t);
     return;
   }
@@ -200,12 +376,60 @@ function renderSankey(rows) {
   }
 }
 
-async function refreshMonth() {
-  const picker = document.getElementById("month-picker");
-  const month = picker instanceof HTMLInputElement ? picker.value : "";
-  const data = await loadMonthly(month || undefined);
-  renderMonthlyTable(data.rows);
+async function refreshBreakdown() {
+  const fromInput = document.getElementById("range-from");
+  const toInput = document.getElementById("range-to");
+  const nextRange = {
+    from: fromInput instanceof HTMLInputElement ? fromInput.value : "",
+    to: toInput instanceof HTMLInputElement ? toInput.value : "",
+  };
+  const reqSeq = ++breakdownSeq;
+
+  const data = await loadBreakdown(nextRange.from, nextRange.to);
+  if (reqSeq !== breakdownSeq) return;
+  currentRange = nextRange;
+
+  const summary = document.getElementById("range-summary");
+  if (summary) {
+    const periodText =
+      data.from && data.to
+        ? data.from === data.to
+          ? data.from
+          : `${data.from} to ${data.to}`
+        : data.from
+          ? `from ${data.from}`
+          : data.to
+            ? `through ${data.to}`
+            : "All time";
+    summary.textContent = `${periodText} · Spending ${formatCents(data.totalSpendingCents)} · Income ${formatCents(data.totalIncomeCents)}`;
+  }
+
+  const stillPresent = data.rows.find((r) => categoryKey(r.categoryName) === selectedCategoryKey);
+  if (!stillPresent) {
+    hideDrilldown();
+  }
+  renderBreakdownTable(data.rows);
   renderSankey(data.rows);
+
+  if (stillPresent) {
+    const seq = ++drilldownSeq;
+    clearDrilldownPanel();
+    try {
+      const txData = await loadCategoryTransactions(
+        stillPresent.categoryName,
+        currentRange.from,
+        currentRange.to,
+      );
+      if (seq === drilldownSeq && reqSeq === breakdownSeq) {
+        renderDrilldown(stillPresent.categoryName, txData.transactions);
+      }
+    } catch (err) {
+      if (seq === drilldownSeq && reqSeq === breakdownSeq) {
+        hideDrilldown();
+      }
+      throw err;
+    }
+  }
 }
 
 async function init() {
@@ -213,14 +437,38 @@ async function init() {
   renderCards(netWorth);
   renderCashflow(cashflow.rows);
 
-  const picker = document.getElementById("month-picker");
-  if (picker instanceof HTMLInputElement && cashflow.rows.length) {
-    picker.value = cashflow.rows[cashflow.rows.length - 1].month;
+  const now = new Date();
+  anchorMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const initialMonth = cashflow.rows.length
+    ? cashflow.rows[cashflow.rows.length - 1].month
+    : anchorMonth;
+
+  const fromInput = document.getElementById("range-from");
+  const toInput = document.getElementById("range-to");
+  if (fromInput instanceof HTMLInputElement) fromInput.value = initialMonth;
+  if (toInput instanceof HTMLInputElement) toInput.value = initialMonth;
+  setActivePreset(initialMonth === anchorMonth ? "this-month" : "");
+
+  for (const btn of document.querySelectorAll(".preset-btn")) {
+    btn.addEventListener("click", () => {
+      if (!(btn instanceof HTMLButtonElement)) return;
+      const preset = btn.dataset.preset || "this-month";
+      const next = computePresetRange(preset);
+      if (fromInput instanceof HTMLInputElement) fromInput.value = next.from;
+      if (toInput instanceof HTMLInputElement) toInput.value = next.to;
+      setActivePreset(preset);
+      refreshBreakdown().catch((err) => window.alert(String(err)));
+    });
   }
-  document.getElementById("load-month")?.addEventListener("click", () => {
-    refreshMonth().catch((err) => window.alert(String(err)));
+
+  document.getElementById("apply-range")?.addEventListener("click", () => {
+    setActivePreset("");
+    refreshBreakdown().catch((err) => window.alert(String(err)));
   });
-  await refreshMonth();
+
+  document.getElementById("drilldown-close")?.addEventListener("click", hideDrilldown);
+
+  await refreshBreakdown();
 }
 
 init().catch((err) => {
