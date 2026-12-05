@@ -336,7 +336,9 @@ function ingestParsedStatements(
       }
     }
   });
-  insertedKeys.push(...fileInsertedKeys);
+  for (const key of fileInsertedKeys) {
+    insertedKeys.push(key);
+  }
   for (const delta of fileDeltas.values()) {
     mergeSnapshotDelta(snapshotDeltas, delta);
   }
