@@ -273,3 +273,35 @@ tr.selected-row {
   font-size: 1rem;
 }
 
+.preset-btn[aria-pressed="true"],
+.matrix-btn[aria-pressed="true"] {
+  font-weight: 600;
+  border-color: #3366cc;
+  background: #3366cc1a;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+th.num,
+td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.matrix-group-row td {
+  font-weight: 600;
+  background: #8881;
+}
+
+.matrix-subtotal-row td,
+.matrix-net-row td {
+  font-weight: 600;
+  border-top: 1px solid #8886;
+}
+
+.matrix-net-row td {
+  background: #8881;
+}
+

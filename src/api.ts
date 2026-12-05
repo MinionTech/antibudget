@@ -19,6 +19,7 @@ import {
 import { setManualTransactionCategoryInDb } from "./manual.js";
 import {
   categoryBreakdown,
+  incomeExpenseCategoryMatrix,
   InvalidDateRangeError,
   listCategoryTransactions,
   listUncategorizedTransactions,
@@ -279,6 +280,36 @@ export function handleGetCashflowReport(ctx: ApiContext): unknown {
   }));
 }
 
+export function handleGetIncomeExpenseMatrix(
+  ctx: ApiContext,
+  query: URLSearchParams,
+): unknown {
+  const hasMonthsParam = query.has("months");
+  const rawMonths = query.get("months")?.trim() ?? "";
+  let months: number | undefined;
+  if (hasMonthsParam) {
+    if (!rawMonths) {
+      throw new ApiError(400, "months must be a positive integer or all");
+    }
+    if (rawMonths.toLowerCase() !== "all") {
+      if (!/^\d+$/.test(rawMonths)) {
+        throw new ApiError(400, "months must be a positive integer or all");
+      }
+      months = Number.parseInt(rawMonths, 10);
+    }
+  }
+  return withDb(ctx, (db) => {
+    try {
+      return incomeExpenseCategoryMatrix(db, { months });
+    } catch (err) {
+      if (err instanceof InvalidDateRangeError) {
+        throw new ApiError(400, err.message);
+      }
+      throw err;
+    }
+  });
+}
+
 export function handleGetNetWorth(ctx: ApiContext): unknown {
   return withDb(ctx, (db) => {
     const accounts = listAccountBalances(db);
@@ -332,6 +363,9 @@ export function handleApiRequest(
     }
     if (method === "GET" && pathname === "/api/reports/cashflow") {
       return { status: 200, body: handleGetCashflowReport(ctx) };
+    }
+    if (method === "GET" && pathname === "/api/reports/income-expense") {
+      return { status: 200, body: handleGetIncomeExpenseMatrix(ctx, query) };
     }
     if (method === "GET" && pathname === "/api/reports/net-worth") {
       return { status: 200, body: handleGetNetWorth(ctx) };

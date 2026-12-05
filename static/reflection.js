@@ -22,6 +22,16 @@ async function loadCashflow() {
   return res.json();
 }
 
+async function loadIncomeExpenseMatrix(months) {
+  const qs = months ? `?months=${encodeURIComponent(months)}` : "";
+  const res = await fetch(`/api/reports/income-expense${qs}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "income-expense matrix failed");
+  }
+  return res.json();
+}
+
 async function loadBreakdown(from, to) {
   const params = new URLSearchParams();
   if (from) params.set("from", from);
@@ -432,6 +442,143 @@ async function refreshBreakdown() {
   }
 }
 
+let matrixSeq = 0;
+
+function setActiveMatrixButton(months) {
+  for (const btn of document.querySelectorAll(".matrix-btn")) {
+    if (btn instanceof HTMLButtonElement) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.matrixMonths === months));
+    }
+  }
+}
+
+function appendMatrixRow(tbody, label, monthlyCents, averageCents, totalCents, className = "") {
+  const tr = document.createElement("tr");
+  if (className) tr.className = className;
+
+  const labelTd = document.createElement("td");
+  labelTd.textContent = label;
+  tr.appendChild(labelTd);
+
+  for (const value of monthlyCents) {
+    const td = document.createElement("td");
+    td.className = `num ${value === 0 ? "" : amountClass(value)}`.trim();
+    td.textContent = value === 0 ? "$0.00" : formatCents(value);
+    tr.appendChild(td);
+  }
+
+  const avgTd = document.createElement("td");
+  avgTd.className = `num ${averageCents === 0 ? "" : amountClass(averageCents)}`.trim();
+  avgTd.textContent = averageCents === 0 ? "$0.00" : formatCents(averageCents);
+  tr.appendChild(avgTd);
+
+  const totalTd = document.createElement("td");
+  totalTd.className = `num ${totalCents === 0 ? "" : amountClass(totalCents)}`.trim();
+  totalTd.textContent = totalCents === 0 ? "$0.00" : formatCents(totalCents);
+  tr.appendChild(totalTd);
+
+  tbody.appendChild(tr);
+}
+
+function appendMatrixGroupHeader(tbody, label, colCount) {
+  const tr = document.createElement("tr");
+  tr.className = "matrix-group-row";
+  const td = document.createElement("td");
+  td.colSpan = colCount;
+  td.textContent = label;
+  tr.appendChild(td);
+  tbody.appendChild(tr);
+}
+
+function renderIncomeExpenseMatrix(report) {
+  const thead = document.getElementById("income-expense-head");
+  const tbody = document.getElementById("income-expense-body");
+  const summary = document.getElementById("matrix-summary");
+  if (!thead || !tbody) return;
+
+  thead.replaceChildren();
+  tbody.replaceChildren();
+
+  if (!report.months.length) {
+    if (summary) summary.textContent = "No non-transfer transactions yet.";
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.textContent = "No data yet.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  if (summary) {
+    summary.textContent = `${report.months[0]} to ${report.months[report.months.length - 1]} (${report.months.length} mo) · Net ${formatCents(report.netTotalCents)}`;
+  }
+
+  const headTr = document.createElement("tr");
+  for (const [idx, col] of ["Category", ...report.months, "Average", "Total"].entries()) {
+    const th = document.createElement("th");
+    if (idx > 0) th.className = "num";
+    th.textContent = col;
+    headTr.appendChild(th);
+  }
+  thead.appendChild(headTr);
+
+  const colCount = report.months.length + 3;
+  appendMatrixGroupHeader(tbody, "Income", colCount);
+  for (const row of report.incomeRows) {
+    appendMatrixRow(
+      tbody,
+      categoryLabel(row.categoryName),
+      row.monthlyCents,
+      row.averageCents,
+      row.totalCents,
+    );
+  }
+  appendMatrixRow(
+    tbody,
+    "Total Income",
+    report.incomeSubtotalByMonth,
+    report.incomeAverageCents,
+    report.incomeTotalCents,
+    "matrix-subtotal-row",
+  );
+
+  appendMatrixGroupHeader(tbody, "Expenses", colCount);
+  for (const row of report.expenseRows) {
+    appendMatrixRow(
+      tbody,
+      categoryLabel(row.categoryName),
+      row.monthlyCents,
+      row.averageCents,
+      row.totalCents,
+    );
+  }
+  appendMatrixRow(
+    tbody,
+    "Total Expenses",
+    report.expenseSubtotalByMonth,
+    report.expenseAverageCents,
+    report.expenseTotalCents,
+    "matrix-subtotal-row",
+  );
+
+  appendMatrixRow(
+    tbody,
+    "Net Income",
+    report.netByMonth,
+    report.netAverageCents,
+    report.netTotalCents,
+    "matrix-net-row",
+  );
+}
+
+async function refreshIncomeExpenseMatrix(months = "12") {
+  const seq = ++matrixSeq;
+  const report = await loadIncomeExpenseMatrix(months);
+  if (seq !== matrixSeq) return;
+  setActiveMatrixButton(months);
+  renderIncomeExpenseMatrix(report);
+}
+
 async function init() {
   const [netWorth, cashflow] = await Promise.all([loadNetWorth(), loadCashflow()]);
   renderCards(netWorth);
@@ -468,7 +615,15 @@ async function init() {
 
   document.getElementById("drilldown-close")?.addEventListener("click", hideDrilldown);
 
-  await refreshBreakdown();
+  for (const btn of document.querySelectorAll(".matrix-btn")) {
+    btn.addEventListener("click", () => {
+      if (!(btn instanceof HTMLButtonElement)) return;
+      const months = btn.dataset.matrixMonths || "12";
+      refreshIncomeExpenseMatrix(months).catch((err) => window.alert(String(err)));
+    });
+  }
+
+  await Promise.all([refreshBreakdown(), refreshIncomeExpenseMatrix("12")]);
 }
 
 init().catch((err) => {
