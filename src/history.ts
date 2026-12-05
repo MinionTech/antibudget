@@ -4,9 +4,11 @@ import {
   insertTransactionFromHistory,
   listAccountBalanceSnapshots,
   openDatabase,
+  replaceAccountBalanceHistory,
   restoreTransactionClassification,
   runInTransaction,
   setAccountLedgerBalance,
+  type AccountBalanceHistoryEntry,
   type AccountBalanceSnapshot,
   type AntibudgetDb,
   type StoredTransactionRow,
@@ -30,6 +32,8 @@ export interface IngestHistoryPayload {
   rows: IngestHistoryRow[];
   accountBalancesBefore: AccountBalanceSnapshot[];
   accountBalancesAfter: AccountBalanceSnapshot[];
+  balanceHistoryBefore?: AccountBalanceHistoryEntry[];
+  balanceHistoryAfter?: AccountBalanceHistoryEntry[];
   categoryChanges?: IngestCategoryChange[];
 }
 
@@ -141,6 +145,9 @@ function applyIngestCategoryChanges(
 
 function applyIngestForward(db: AntibudgetDb, payload: IngestHistoryPayload): void {
   syncAccountsForIngestRedo(db, payload.accountBalancesAfter ?? []);
+  if (payload.balanceHistoryAfter !== undefined) {
+    replaceAccountBalanceHistory(db, payload.balanceHistoryAfter);
+  }
   for (const row of payload.rows) {
     insertTransactionFromHistory(db, row);
   }
@@ -159,6 +166,9 @@ function applyIngestBackward(db: AntibudgetDb, payload: IngestHistoryPayload): v
     payload.accountBalancesBefore ?? [],
     payload.accountBalancesAfter ?? [],
   );
+  if (payload.balanceHistoryBefore !== undefined) {
+    replaceAccountBalanceHistory(db, payload.balanceHistoryBefore);
+  }
 }
 
 function accountSnapshotMap(
@@ -228,16 +238,22 @@ export function recordIngestHistory(
   accountBalancesBefore: AccountBalanceSnapshot[],
   accountBalancesAfter: AccountBalanceSnapshot[],
   categoryChanges: IngestCategoryChange[] = [],
+  balanceHistoryBefore?: AccountBalanceHistoryEntry[],
+  balanceHistoryAfter?: AccountBalanceHistoryEntry[],
 ): void {
   const unchangedBalances =
     JSON.stringify(accountBalancesBefore) === JSON.stringify(accountBalancesAfter);
-  if (rows.length === 0 && unchangedBalances && categoryChanges.length === 0) {
+  const unchangedHistory =
+    JSON.stringify(balanceHistoryBefore ?? []) === JSON.stringify(balanceHistoryAfter ?? []);
+  if (rows.length === 0 && unchangedBalances && unchangedHistory && categoryChanges.length === 0) {
     return;
   }
   appendEvent(db, "ingest", {
     rows,
     accountBalancesBefore,
     accountBalancesAfter,
+    ...(balanceHistoryBefore !== undefined ? { balanceHistoryBefore } : {}),
+    ...(balanceHistoryAfter !== undefined ? { balanceHistoryAfter } : {}),
     categoryChanges,
   } satisfies IngestHistoryPayload);
 }

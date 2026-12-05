@@ -579,9 +579,133 @@ async function refreshIncomeExpenseMatrix(months = "12") {
   renderIncomeExpenseMatrix(report);
 }
 
+async function saveAccountName(acctId, name) {
+  const res = await fetch("/api/accounts/name", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ acctId, name }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "Failed to update account name");
+  }
+  return res.json();
+}
+
+async function refreshNetWorthViews() {
+  const netWorth = await loadNetWorth();
+  renderCards(netWorth);
+  renderAccountBalances(netWorth);
+  renderNetWorthHistory(netWorth.history || []);
+}
+
+function renderAccountBalances(netWorth) {
+  const tbody = document.getElementById("account-balances-body");
+  if (!tbody) return;
+  tbody.replaceChildren();
+
+  const accounts = netWorth.accounts || [];
+  if (!accounts.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.textContent = "No accounts imported yet.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const acct of accounts) {
+    const tr = document.createElement("tr");
+
+    const nameTd = document.createElement("td");
+    const form = document.createElement("form");
+    form.className = "account-name-form";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "account-name-input";
+    input.value = acct.name || "";
+    input.placeholder = acct.acctId;
+    input.maxLength = 100;
+    input.setAttribute("aria-label", `Friendly name for ${acct.acctId}`);
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.textContent = "Save";
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      saveBtn.disabled = true;
+      try {
+        await saveAccountName(acct.acctId, input.value.trim() || null);
+        await refreshNetWorthViews();
+      } catch (err) {
+        window.alert(String(err));
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+    form.appendChild(input);
+    form.appendChild(saveBtn);
+    nameTd.appendChild(form);
+    tr.appendChild(nameTd);
+
+    const idTd = document.createElement("td");
+    idTd.textContent = acct.acctId;
+    tr.appendChild(idTd);
+
+    const balTd = document.createElement("td");
+    balTd.className = "num";
+    if (acct.ledgerBalanceCents === null) {
+      balTd.textContent = "—";
+    } else {
+      balTd.classList.add(amountClass(acct.ledgerBalanceCents));
+      balTd.textContent = formatCents(acct.ledgerBalanceCents);
+    }
+    tr.appendChild(balTd);
+
+    const asOfTd = document.createElement("td");
+    asOfTd.textContent = acct.balanceAsOf ? acct.balanceAsOf.slice(0, 10) : "—";
+    tr.appendChild(asOfTd);
+
+    tbody.appendChild(tr);
+  }
+}
+
+function renderNetWorthHistory(history) {
+  const root = document.getElementById("net-worth-history");
+  if (!root) return;
+  root.replaceChildren();
+  if (!history.length) {
+    root.textContent = "No balance history yet.";
+    return;
+  }
+  const maxAbs = Math.max(...history.map((p) => Math.abs(p.totalCents)), 1);
+  for (const point of history) {
+    const wrap = document.createElement("div");
+    wrap.className = "bar-row";
+    const monthLabel = document.createElement("span");
+    monthLabel.textContent = point.month;
+    wrap.appendChild(monthLabel);
+    const track = document.createElement("div");
+    track.className = "bar-track";
+    const bar = document.createElement("div");
+    bar.className = point.totalCents < 0 ? "bar-net-neg" : "bar-net-pos";
+    bar.style.width = `${(Math.abs(point.totalCents) / maxAbs) * 100}%`;
+    bar.title = `${point.month}: ${formatCents(point.totalCents)}`;
+    track.appendChild(bar);
+    wrap.appendChild(track);
+    const val = document.createElement("span");
+    val.className = `num ${amountClass(point.totalCents)}`;
+    val.textContent = formatCents(point.totalCents);
+    wrap.appendChild(val);
+    root.appendChild(wrap);
+  }
+}
+
 async function init() {
   const [netWorth, cashflow] = await Promise.all([loadNetWorth(), loadCashflow()]);
   renderCards(netWorth);
+  renderAccountBalances(netWorth);
+  renderNetWorthHistory(netWorth.history || []);
   renderCashflow(cashflow.rows);
 
   const now = new Date();

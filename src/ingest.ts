@@ -8,12 +8,15 @@ import { resolvePaths, type AntibudgetPaths } from "./config.js";
 import {
   countTransactions,
   insertTransactionIgnore,
+  listAccountBalanceHistory,
   listAccountBalanceSnapshots,
   loadStoredTransactionRows,
   openDatabase,
   runInTransaction,
+  syncAccountLedgerBalanceFromSnapshots,
   transactionKeyString,
   upsertAccount,
+  upsertAccountBalanceSnapshot,
   type AntibudgetDb,
   type TransactionKey,
 } from "./db.js";
@@ -151,6 +154,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
     let transactionsSkipped = 0;
     const recordHistory = options.recordHistory !== false;
     const accountBalancesBefore = recordHistory ? listAccountBalanceSnapshots(db) : null;
+    const balanceHistoryBefore = recordHistory ? listAccountBalanceHistory(db) : null;
     const insertedKeys: TransactionKey[] = [];
     let ingestError: unknown;
     let historyError: unknown;
@@ -182,6 +186,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
         try {
           const rows = loadStoredTransactionRows(db, insertedKeys);
           const accountBalancesAfter = listAccountBalanceSnapshots(db);
+          const balanceHistoryAfter = listAccountBalanceHistory(db);
           const excludeKeys = new Set(
             insertedKeys.map((key) => transactionKeyString(key.accountId, key.fitid)),
           );
@@ -195,6 +200,8 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
               accountBalancesBefore,
               accountBalancesAfter,
               categoryChanges,
+              balanceHistoryBefore ?? undefined,
+              balanceHistoryAfter,
             );
           });
         } catch (error) {
@@ -259,11 +266,7 @@ function ingestParsedStatements(
 ): void {
   runInTransaction(db, () => {
     for (const parsed of statements) {
-      const account = upsertAccount(
-        db,
-        parsed.account.acctId,
-        parsed.account.ledgerBalanceCents,
-      );
+      const account = upsertAccount(db, parsed.account.acctId, null);
 
       for (const tx of parsed.transactions) {
         const inserted = insertTransactionIgnore(db, {
@@ -277,6 +280,23 @@ function ingestParsedStatements(
         if (inserted) {
           insertedKeys.push({ accountId: account.id, fitid: tx.fitid });
         }
+      }
+
+      if (parsed.account.ledgerBalanceCents !== null) {
+        let asOf = parsed.account.ledgerBalanceAsOf;
+        if (!asOf && parsed.transactions.length > 0) {
+          asOf = parsed.transactions.reduce(
+            (latest, tx) => (tx.postedAt > latest ? tx.postedAt : latest),
+            parsed.transactions[0].postedAt,
+          );
+        }
+        upsertAccountBalanceSnapshot(
+          db,
+          account.id,
+          parsed.account.ledgerBalanceCents,
+          asOf ?? new Date().toISOString(),
+        );
+        syncAccountLedgerBalanceFromSnapshots(db, account.id);
       }
     }
   });

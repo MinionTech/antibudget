@@ -3,6 +3,7 @@ import fs from "node:fs";
 export interface ParsedOfxAccount {
   acctId: string;
   ledgerBalanceCents: number | null;
+  ledgerBalanceAsOf: string | null;
 }
 
 export interface ParsedOfxTransaction {
@@ -134,9 +135,14 @@ function parseStatementBlock(block: string, xmlLike: boolean): ParsedOfxStatemen
   const acctId = extractAccountId(block, xmlLike);
 
   let ledgerBalanceCents: number | null = null;
-  const balAmt = extractNestedAmount(block, "LEDGERBAL", "BALAMT", xmlLike);
+  const balAmt = extractNestedTag(block, "LEDGERBAL", "BALAMT", xmlLike);
   if (balAmt !== null) {
     ledgerBalanceCents = ofxAmountToCents(balAmt);
+  }
+  let ledgerBalanceAsOf: string | null = null;
+  const dtAsOf = extractNestedTag(block, "LEDGERBAL", "DTASOF", xmlLike);
+  if (dtAsOf) {
+    ledgerBalanceAsOf = ofxDateToIso(dtAsOf);
   }
 
   const transactions: ParsedOfxTransaction[] = [];
@@ -162,7 +168,7 @@ function parseStatementBlock(block: string, xmlLike: boolean): ParsedOfxStatemen
   }
 
   return {
-    account: { acctId, ledgerBalanceCents },
+    account: { acctId, ledgerBalanceCents, ledgerBalanceAsOf },
     transactions,
   };
 }
@@ -257,15 +263,18 @@ function uniqueNonEmpty(values: string[]): string[] {
   return [...new Set(values.filter((v) => v.length > 0))];
 }
 
-function extractNestedAmount(
+function extractNestedTag(
   content: string,
   outer: string,
   inner: string,
   xml: boolean,
 ): string | null {
   const outerRe = xml
-    ? new RegExp(`<${outer}>[\\s\\S]*?</${outer}>`, "i")
-    : new RegExp(`<${outer}>[\\s\\S]*?(?=<${outer}>|<${outer}/|$)`, "i");
+    ? new RegExp(`<${outer}\\b[^>]*>[\\s\\S]*?</${outer}>`, "i")
+    : new RegExp(
+        `<${outer}\\b[^>]*>[\\s\\S]*?(?=</${outer}>|</?(?:AVAILBAL|LEDGERBAL|BANKTRANLIST|(?:CC)?STMTRS|OFX)\\b|<${outer}\\b|$)`,
+        "i",
+      );
   const block = content.match(outerRe)?.[0];
   if (!block) {
     return null;

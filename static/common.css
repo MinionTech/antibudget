@@ -305,3 +305,24 @@ td.num {
   background: #8881;
 }
 
+.account-name-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.account-name-input {
+  width: 12rem;
+  max-width: 100%;
+}
+
+.bar-net-pos {
+  height: 100%;
+  background: #2e8540;
+}
+
+.bar-net-neg {
+  height: 100%;
+  background: #c0392b;
+}
+
