@@ -622,6 +622,20 @@ test("GET /api/reports/income-expense supports all, windowed months, and 400 val
       assert.equal(gapWindow.expenseRows[0].categoryName, null);
       assert.deepEqual(gapWindow.expenseRows[0].monthlyCents, [0, -5_000]);
       assert.equal(gapWindow.netTotalCents, 15_000);
+
+      // December 9999 boundary: terminates cleanly and includes 9999-12 timestamps
+      insertTransactionIgnore(db, {
+        accountId: acct.id,
+        fitid: "tx-9999-12",
+        amountCents: 42_000,
+        postedAt: "9999-12-31T23:59:59Z",
+        payee: "FAR_FUTURE",
+        memo: "Edge year",
+      });
+      const edgeMatrix = incomeExpenseCategoryMatrix(db, { months: 1 });
+      assert.deepEqual(edgeMatrix.months, ["9999-12"]);
+      assert.equal(edgeMatrix.incomeTotalCents, 42_000);
+      assert.equal(edgeMatrix.netTotalCents, 42_000);
     } finally {
       db.close();
     }

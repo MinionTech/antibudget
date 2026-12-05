@@ -151,6 +151,9 @@ function parseDateBound(raw: string, bound: "start" | "end"): string {
     if (bound === "start") {
       return `${monthMatch[1]}-${monthMatch[2]}-01`;
     }
+    if (year === 9999 && month === 12) {
+      return "9999-12-32";
+    }
     const nextMonth = month === 12 ? 1 : month + 1;
     const nextYear = month === 12 ? year + 1 : year;
     return `${String(nextYear).padStart(4, "0")}-${pad2(nextMonth)}-01`;
@@ -177,6 +180,9 @@ function parseDateBound(raw: string, bound: "start" | "end"): string {
       return trimmed;
     }
     const nextDay = new Date(date.getTime() + 86_400_000);
+    if (nextDay.getUTCFullYear() > 9999) {
+      return "9999-12-32";
+    }
     return `${String(nextDay.getUTCFullYear()).padStart(4, "0")}-${pad2(nextDay.getUTCMonth() + 1)}-${pad2(nextDay.getUTCDate())}`;
   }
 
@@ -323,19 +329,27 @@ function roundAverage(totalCents: number, monthCount: number): number {
   return monthCount > 0 ? Math.round(totalCents / monthCount) || 0 : 0;
 }
 
+function monthOrdinal(yyyyMm: string): number {
+  const dash = yyyyMm.lastIndexOf("-");
+  const yStr = yyyyMm.slice(0, dash);
+  const mStr = yyyyMm.slice(dash + 1);
+  return Number.parseInt(yStr, 10) * 12 + (Number.parseInt(mStr, 10) - 1);
+}
+
 function addCalendarMonths(yyyyMm: string, deltaMonths: number): string {
-  const [yStr, mStr] = yyyyMm.split("-");
-  const total =
-    Number.parseInt(yStr, 10) * 12 + (Number.parseInt(mStr, 10) - 1) + deltaMonths;
+  const total = monthOrdinal(yyyyMm) + deltaMonths;
   const year = Math.floor(total / 12);
   const month = (((total % 12) + 12) % 12) + 1;
-  return `${String(year).padStart(4, "0")}-${pad2(month)}`;
+  const yearStr =
+    year < 0 ? `-${String(Math.abs(year)).padStart(4, "0")}` : String(year).padStart(4, "0");
+  return `${yearStr}-${pad2(month)}`;
 }
 
 function buildContiguousMonths(startMonth: string, endMonth: string): string[] {
   const result: string[] = [];
   let current = startMonth;
-  while (current <= endMonth) {
+  const endOrd = monthOrdinal(endMonth);
+  while (monthOrdinal(current) <= endOrd) {
     result.push(current);
     current = addCalendarMonths(current, 1);
   }
@@ -387,7 +401,8 @@ export function incomeExpenseCategoryMatrix(
     options.months !== undefined
       ? addCalendarMonths(bounds.maxMonth, -(options.months - 1))
       : bounds.minMonth;
-  const startMonth = windowStart > bounds.minMonth ? windowStart : bounds.minMonth;
+  const startMonth =
+    monthOrdinal(windowStart) > monthOrdinal(bounds.minMonth) ? windowStart : bounds.minMonth;
   const endMonth = bounds.maxMonth;
   const months = buildContiguousMonths(startMonth, endMonth);
   const monthCount = months.length;
