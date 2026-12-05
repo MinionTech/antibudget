@@ -575,6 +575,7 @@ async function refreshIncomeExpenseMatrix(months = "12") {
   const seq = ++matrixSeq;
   const report = await loadIncomeExpenseMatrix(months);
   if (seq !== matrixSeq) return;
+  setActiveMatrixButton(months);
   renderIncomeExpenseMatrix(report);
 }
 
@@ -618,7 +619,6 @@ async function init() {
     btn.addEventListener("click", () => {
       if (!(btn instanceof HTMLButtonElement)) return;
       const months = btn.dataset.matrixMonths || "12";
-      setActiveMatrixButton(months);
       refreshIncomeExpenseMatrix(months).catch((err) => window.alert(String(err)));
     });
   }

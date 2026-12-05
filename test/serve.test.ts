@@ -586,11 +586,44 @@ test("GET /api/reports/income-expense supports all, windowed months, and 400 val
     assert.deepEqual(winBody.months, ["2026-02", "2026-03"]);
     assert.equal(winBody.netTotalCents, -7_000);
 
-    for (const badQuery of ["0", "-2", "abc", "121"]) {
+    for (const badQuery of ["", "   ", "0", "-2", "abc", "121"]) {
       const badRes = await fetch(
         `${started.url}/api/reports/income-expense?months=${encodeURIComponent(badQuery)}`,
       );
       assert.equal(badRes.status, 400);
+    }
+
+    // Gap month + separate uncategorized credit/debit flows
+    const db = openDatabase(paths.dbPath);
+    try {
+      const acct = upsertAccount(db, "acct-main", 500_000);
+      insertTransactionIgnore(db, {
+        accountId: acct.id,
+        fitid: "tx-may-uncat-in",
+        amountCents: 20_000,
+        postedAt: "2026-05-02T12:00:00Z",
+        payee: "REWARD",
+        memo: "Uncat inflow",
+      });
+      insertTransactionIgnore(db, {
+        accountId: acct.id,
+        fitid: "tx-may-uncat-out",
+        amountCents: -5_000,
+        postedAt: "2026-05-03T12:00:00Z",
+        payee: "KIOSK",
+        memo: "Uncat outflow",
+      });
+      const gapWindow = incomeExpenseCategoryMatrix(db, { months: 2 });
+      assert.deepEqual(gapWindow.months, ["2026-04", "2026-05"]);
+      assert.equal(gapWindow.incomeRows.length, 1);
+      assert.equal(gapWindow.incomeRows[0].categoryName, null);
+      assert.deepEqual(gapWindow.incomeRows[0].monthlyCents, [0, 20_000]);
+      assert.equal(gapWindow.expenseRows.length, 1);
+      assert.equal(gapWindow.expenseRows[0].categoryName, null);
+      assert.deepEqual(gapWindow.expenseRows[0].monthlyCents, [0, -5_000]);
+      assert.equal(gapWindow.netTotalCents, 15_000);
+    } finally {
+      db.close();
     }
   } finally {
     await new Promise<void>((resolve, reject) => {
