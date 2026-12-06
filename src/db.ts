@@ -432,7 +432,7 @@ export function setTransactionTransfer(
     .prepare(
       `
     UPDATE transactions
-    SET is_transfer = ?
+    SET is_transfer = ?, is_manual_override = 1
     WHERE account_id = ? AND fitid = ?
   `,
     )

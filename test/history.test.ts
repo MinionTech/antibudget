@@ -11,6 +11,7 @@ import {
   handleSetTransactionCategory,
   handleUndo,
 } from "../src/api.js";
+import { categorizeTransactions } from "../src/categorize.js";
 import { resolvePaths } from "../src/config.js";
 import {
   countTransactions,
@@ -357,6 +358,19 @@ test("undo and redo restore manual transfer toggle and category update", () => {
     const afterRedo = listAllTransactions(db).find((r) => r.fitid === tx.fitid);
     assert.equal(afterRedo?.categoryName, "Dining");
     assert.equal(afterRedo?.isTransfer, true);
+    assert.equal(afterRedo?.isManualOverride, true);
+
+    // Re-running rules must not overwrite manual transfer override even if cleared to false
+    fs.copyFileSync(rulesExamplePath, paths.rulesPath);
+    setManualTransactionTransferInDb(db, {
+      acctId: tx.acctId,
+      fitid: tx.fitid,
+      isTransfer: false,
+    });
+    categorizeTransactions({ paths, db });
+    const afterRules = listAllTransactions(db).find((r) => r.fitid === tx.fitid);
+    assert.equal(afterRules?.isTransfer, false);
+    assert.equal(afterRules?.isManualOverride, true);
   } finally {
     db.close();
     fs.rmSync(paths.home, { recursive: true, force: true });

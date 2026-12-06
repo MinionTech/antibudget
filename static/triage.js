@@ -18,13 +18,22 @@ let accounts = [];
 let currentMode = "uncategorized";
 /** @type {number} */
 let loadGeneration = 0;
+/** @type {number} */
+let loadsInFlight = 0;
+/** @type {number} */
+let categoriesGeneration = 0;
 
 async function loadCategories() {
+  const generation = ++categoriesGeneration;
   const res = await fetch("/api/categories");
   if (!res.ok) throw new Error("Failed to load categories");
   const data = await res.json();
+  if (generation !== categoriesGeneration) {
+    return false;
+  }
   categories = data.categories || [];
   renderCategoryFilterOptions();
+  return true;
 }
 
 async function loadAccounts() {
@@ -67,13 +76,13 @@ function renderCategoryFilterOptions() {
   select.appendChild(allOpt);
 
   const uncatOpt = document.createElement("option");
-  uncatOpt.value = "__uncategorized__";
+  uncatOpt.value = "special:uncategorized";
   uncatOpt.textContent = "(uncategorized)";
   select.appendChild(uncatOpt);
 
   for (const cat of categories) {
     const opt = document.createElement("option");
-    opt.value = cat.name;
+    opt.value = `cat:${cat.name}`;
     opt.textContent = cat.name;
     select.appendChild(opt);
   }
@@ -88,12 +97,23 @@ function populateRowCategorySelect(select, selectedName) {
   blank.value = "";
   blank.textContent = "(choose)";
   select.appendChild(blank);
+  let hasSelected = !selectedName;
   for (const cat of categories) {
     const opt = document.createElement("option");
     opt.value = cat.name;
     opt.textContent = cat.name;
-    if (cat.name === selectedName) opt.selected = true;
+    if (cat.name === selectedName) {
+      opt.selected = true;
+      hasSelected = true;
+    }
     select.appendChild(opt);
+  }
+  if (selectedName && !hasSelected) {
+    const fallback = document.createElement("option");
+    fallback.value = selectedName;
+    fallback.textContent = selectedName;
+    fallback.selected = true;
+    select.appendChild(fallback);
   }
   const custom = document.createElement("option");
   custom.value = "__new__";
@@ -133,10 +153,10 @@ function rowMatchesActiveFilters(updated) {
     const catFilter = document.getElementById("category-filter");
     const selectedCat = catFilter instanceof HTMLSelectElement ? catFilter.value : "";
     if (updated.categoryName !== undefined) {
-      if (selectedCat === "__uncategorized__" && updated.categoryName !== null) {
+      if (selectedCat === "special:uncategorized" && updated.categoryName !== null) {
         return false;
       }
-      if (selectedCat && selectedCat !== "__uncategorized__" && updated.categoryName !== selectedCat) {
+      if (selectedCat.startsWith("cat:") && updated.categoryName !== selectedCat.slice(4)) {
         return false;
       }
     }
@@ -149,6 +169,14 @@ function rowMatchesActiveFilters(updated) {
     if (selectedTransfer === "exclude" && updated.isTransfer) return false;
   }
   return true;
+}
+
+function invalidatePendingLoads() {
+  const hadPending = loadsInFlight > 0;
+  loadGeneration += 1;
+  if (hadPending) {
+    void loadTransactions().catch(() => {});
+  }
 }
 
 async function onCategoryChange(select) {
@@ -185,6 +213,7 @@ async function onCategoryChange(select) {
       return;
     }
     select.dataset.prevValue = name;
+    invalidatePendingLoads();
     if (!rowMatchesActiveFilters({ categoryName: name })) {
       select.closest("tr")?.remove();
       updateCount();
@@ -195,7 +224,9 @@ async function onCategoryChange(select) {
       }),
     );
     void loadCategories()
-      .then(() => syncRowSelectOptions())
+      .then((applied) => {
+        if (applied) syncRowSelectOptions();
+      })
       .catch(() => {});
   } catch (err) {
     window.alert(String(err));
@@ -237,6 +268,7 @@ async function onTransferToggle(input) {
       input.checked = !nextChecked;
       return;
     }
+    invalidatePendingLoads();
     if (!rowMatchesActiveFilters({ isTransfer: nextChecked })) {
       input.closest("tr")?.remove();
       updateCount();
@@ -335,105 +367,110 @@ function setMode(mode) {
 
 async function loadTransactions() {
   const generation = ++loadGeneration;
-  const filters = readActiveFilters();
-  const params = new URLSearchParams();
-  if (filters.q) params.set("q", filters.q);
-  if (filters.acctId) params.set("account", filters.acctId);
-  if (filters.month) params.set("month", filters.month);
-  if (currentMode === "uncategorized") {
-    params.set("uncategorized", "1");
-  } else if (filters.category === "__uncategorized__") {
-    params.set("uncategorized", "1");
-  } else if (filters.category) {
-    params.set("category", filters.category);
-  }
-  if (filters.transfer && filters.transfer !== "all") {
-    params.set("transfer", filters.transfer);
-  }
-
-  const res = await fetch(`/api/transactions?${params.toString()}`);
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error ?? "Failed to load transactions");
-  }
-  const data = await res.json();
-  if (generation !== loadGeneration) {
-    return;
-  }
-  const tbody = document.getElementById("triage-body");
-  if (!tbody) return;
-  tbody.replaceChildren();
-
-  const rows = data.transactions || [];
-  if (rows.length === 0) {
-    const tr = document.createElement("tr");
-    tr.dataset.placeholder = "true";
-    const td = document.createElement("td");
-    td.colSpan = 7;
-    td.className = "status";
-    if (hasActiveFilter(filters)) {
-      td.textContent = emptyTransactionsMessage(filters, 0);
-    } else {
-      const transactionCount = await ledgerTransactionCount();
-      if (generation !== loadGeneration) {
-        return;
-      }
-      if (transactionCount !== null) {
-        await syncEmptyLedgerDropZone(transactionCount);
-      }
-      if (generation !== loadGeneration) {
-        return;
-      }
-      td.textContent =
-        transactionCount === null
-          ? "No transactions to show."
-          : emptyTransactionsMessage(filters, transactionCount);
+  loadsInFlight += 1;
+  try {
+    const filters = readActiveFilters();
+    const params = new URLSearchParams();
+    if (filters.q) params.set("q", filters.q);
+    if (filters.acctId) params.set("account", filters.acctId);
+    if (filters.month) params.set("month", filters.month);
+    if (currentMode === "uncategorized") {
+      params.set("uncategorized", "1");
+    } else if (filters.category === "special:uncategorized") {
+      params.set("uncategorized", "1");
+    } else if (filters.category.startsWith("cat:")) {
+      params.set("category", filters.category.slice(4));
     }
-    tr.appendChild(td);
-    tbody.appendChild(tr);
+    if (filters.transfer && filters.transfer !== "all") {
+      params.set("transfer", filters.transfer);
+    }
+
+    const res = await fetch(`/api/transactions?${params.toString()}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error ?? "Failed to load transactions");
+    }
+    const data = await res.json();
+    if (generation !== loadGeneration) {
+      return;
+    }
+    const tbody = document.getElementById("triage-body");
+    if (!tbody) return;
+    tbody.replaceChildren();
+
+    const rows = data.transactions || [];
+    if (rows.length === 0) {
+      const tr = document.createElement("tr");
+      tr.dataset.placeholder = "true";
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "status";
+      if (hasActiveFilter(filters)) {
+        td.textContent = emptyTransactionsMessage(filters, 0);
+      } else {
+        const transactionCount = await ledgerTransactionCount();
+        if (generation !== loadGeneration) {
+          return;
+        }
+        if (transactionCount !== null) {
+          await syncEmptyLedgerDropZone(transactionCount);
+        }
+        if (generation !== loadGeneration) {
+          return;
+        }
+        td.textContent =
+          transactionCount === null
+            ? "No transactions to show."
+            : emptyTransactionsMessage(filters, transactionCount);
+      }
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      updateCount();
+      return;
+    }
+
+    const wrap = document.getElementById("ingest-drop-wrap");
+    if (wrap) wrap.hidden = true;
+
+    for (const tx of rows) {
+      const tr = document.createElement("tr");
+
+      const postedTd = document.createElement("td");
+      postedTd.textContent = tx.postedAt.slice(0, 10);
+      tr.appendChild(postedTd);
+
+      const acctTd = document.createElement("td");
+      acctTd.textContent = tx.accountName || tx.acctId;
+      tr.appendChild(acctTd);
+
+      const payeeTd = document.createElement("td");
+      payeeTd.textContent = tx.payee ?? "";
+      tr.appendChild(payeeTd);
+
+      const memoTd = document.createElement("td");
+      memoTd.textContent = tx.memo ?? "";
+      tr.appendChild(memoTd);
+
+      const amtTd = document.createElement("td");
+      amtTd.className = `num ${amountClass(tx.amountCents)}`;
+      amtTd.textContent = formatCents(tx.amountCents);
+      tr.appendChild(amtTd);
+
+      const catTd = document.createElement("td");
+      catTd.appendChild(categorySelect(tx.acctId, tx.fitid, tx.categoryName ?? null));
+      tr.appendChild(catTd);
+
+      const transferTd = document.createElement("td");
+      transferTd.className = "transfer-cell";
+      transferTd.appendChild(transferCheckbox(tx.acctId, tx.fitid, tx.isTransfer));
+      tr.appendChild(transferTd);
+
+      tbody.appendChild(tr);
+    }
     updateCount();
-    return;
+  } finally {
+    loadsInFlight -= 1;
   }
-
-  const wrap = document.getElementById("ingest-drop-wrap");
-  if (wrap) wrap.hidden = true;
-
-  for (const tx of rows) {
-    const tr = document.createElement("tr");
-
-    const postedTd = document.createElement("td");
-    postedTd.textContent = tx.postedAt.slice(0, 10);
-    tr.appendChild(postedTd);
-
-    const acctTd = document.createElement("td");
-    acctTd.textContent = tx.accountName || tx.acctId;
-    tr.appendChild(acctTd);
-
-    const payeeTd = document.createElement("td");
-    payeeTd.textContent = tx.payee ?? "";
-    tr.appendChild(payeeTd);
-
-    const memoTd = document.createElement("td");
-    memoTd.textContent = tx.memo ?? "";
-    tr.appendChild(memoTd);
-
-    const amtTd = document.createElement("td");
-    amtTd.className = `num ${amountClass(tx.amountCents)}`;
-    amtTd.textContent = formatCents(tx.amountCents);
-    tr.appendChild(amtTd);
-
-    const catTd = document.createElement("td");
-    catTd.appendChild(categorySelect(tx.acctId, tx.fitid, tx.categoryName ?? null));
-    tr.appendChild(catTd);
-
-    const transferTd = document.createElement("td");
-    transferTd.className = "transfer-cell";
-    transferTd.appendChild(transferCheckbox(tx.acctId, tx.fitid, tx.isTransfer));
-    tr.appendChild(transferTd);
-
-    tbody.appendChild(tr);
-  }
-  updateCount();
 }
 
 function clearFilters() {
