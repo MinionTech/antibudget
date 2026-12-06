@@ -185,14 +185,45 @@ function rowMatchesActiveFilters(updated) {
   return true;
 }
 
+function findRenderedRow(acctId, fitid) {
+  const tbody = document.getElementById("triage-body");
+  if (!tbody || !acctId || !fitid) return null;
+  for (const row of tbody.querySelectorAll("tr")) {
+    if (row.dataset.acctId === acctId && row.dataset.fitid === fitid) {
+      return row;
+    }
+  }
+  return null;
+}
+
 function reconcileAfterRowEdit(el, updated) {
   const hadPending = loadsInFlight > 0;
+  const wasDetached = !el.isConnected;
   loadGeneration += 1;
-  if (el.isConnected && !rowMatchesActiveFilters(updated)) {
-    el.closest("tr")?.remove();
-    updateCount();
+  const liveRow = el.isConnected
+    ? el.closest("tr")
+    : findRenderedRow(el.dataset.acctId, el.dataset.fitid);
+  if (liveRow) {
+    if (!rowMatchesActiveFilters(updated)) {
+      liveRow.remove();
+      updateCount();
+    } else if (wasDetached) {
+      if (updated.categoryName !== undefined) {
+        const sel = liveRow.querySelector("select");
+        if (sel instanceof HTMLSelectElement) {
+          sel.dataset.prevValue = updated.categoryName || "";
+          populateRowCategorySelect(sel, updated.categoryName || null);
+        }
+      }
+      if (updated.isTransfer !== undefined) {
+        const cb = liveRow.querySelector('input[type="checkbox"]');
+        if (cb instanceof HTMLInputElement) {
+          cb.checked = Boolean(updated.isTransfer);
+        }
+      }
+    }
   }
-  if (hadPending || !el.isConnected) {
+  if (hadPending || wasDetached) {
     void loadTransactions().catch(() => {});
   }
 }
@@ -447,6 +478,8 @@ async function loadTransactions() {
 
     for (const tx of rows) {
       const tr = document.createElement("tr");
+      tr.dataset.acctId = tx.acctId;
+      tr.dataset.fitid = tx.fitid;
 
       const postedTd = document.createElement("td");
       postedTd.textContent = tx.postedAt.slice(0, 10);
