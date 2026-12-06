@@ -25,7 +25,10 @@ import {
   undoLedgerMutation,
 } from "../src/history.js";
 import { ingestOfxPaths } from "../src/ingest.js";
-import { setManualTransactionCategoryInDb } from "../src/manual.js";
+import {
+  setManualTransactionCategoryInDb,
+  setManualTransactionTransferInDb,
+} from "../src/manual.js";
 
 const repoRoot = path.join(import.meta.dirname, "..", "..");
 const fixturePath = path.join(repoRoot, "fixtures", "sample.ofx");
@@ -309,5 +312,53 @@ test("undo and redo ingest restore multi-snapshot account_balance_snapshots hist
     }
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("undo and redo restore manual transfer toggle and category update", () => {
+  const paths = setupHomeWithIngest();
+  const db = openDatabase(paths.dbPath);
+  try {
+    const txs = listAllTransactions(db);
+    assert.ok(txs.length >= 1);
+    const tx = txs[0];
+    assert.equal(tx.isTransfer, false);
+
+    setManualTransactionCategoryInDb(db, {
+      acctId: tx.acctId,
+      fitid: tx.fitid,
+      categoryName: "Dining",
+    });
+    setManualTransactionTransferInDb(db, {
+      acctId: tx.acctId,
+      fitid: tx.fitid,
+      isTransfer: true,
+    });
+
+    const afterTransfer = listAllTransactions(db).find((r) => r.fitid === tx.fitid);
+    assert.equal(afterTransfer?.isTransfer, true);
+    assert.equal(afterTransfer?.categoryName, "Dining");
+    assert.equal(getHistoryStatus(db).undoLabel, `Transfer toggle (${tx.fitid})`);
+
+    const undoTransfer = undoLedgerMutation(db);
+    assert.equal(undoTransfer.applied, true);
+    const afterUndoTransfer = listAllTransactions(db).find((r) => r.fitid === tx.fitid);
+    assert.equal(afterUndoTransfer?.isTransfer, false);
+    assert.equal(afterUndoTransfer?.categoryName, "Dining");
+
+    const undoCategory = undoLedgerMutation(db);
+    assert.equal(undoCategory.applied, true);
+    const afterUndoCategory = listAllTransactions(db).find((r) => r.fitid === tx.fitid);
+    assert.equal(afterUndoCategory?.categoryName, null);
+    assert.equal(afterUndoCategory?.isManualOverride, false);
+
+    redoLedgerMutation(db);
+    redoLedgerMutation(db);
+    const afterRedo = listAllTransactions(db).find((r) => r.fitid === tx.fitid);
+    assert.equal(afterRedo?.categoryName, "Dining");
+    assert.equal(afterRedo?.isTransfer, true);
+  } finally {
+    db.close();
+    fs.rmSync(paths.home, { recursive: true, force: true });
   }
 });

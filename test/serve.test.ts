@@ -734,3 +734,176 @@ test("GET /api/reports/net-worth and PUT /api/accounts/name return account balan
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("GET /api/transactions, GET /api/accounts, PUT /api/transactions/transfer, undo/redo, and /triage UI markup", async () => {
+  const paths = setupMultiMonthBreakdownHome();
+  const db = openDatabase(paths.dbPath);
+  try {
+    const sav = upsertAccount(db, "acct-sav", 200_000);
+    const utilities = getOrCreateCategory(db, "Utilities");
+    insertTransactionIgnore(db, {
+      accountId: sav.id,
+      fitid: "tx-sav-xfer",
+      amountCents: -50_000,
+      postedAt: "2026-02-15T12:00:00Z",
+      payee: "E-TRANSFER",
+      memo: "Savings move",
+    });
+    db.prepare(
+      "UPDATE transactions SET category_id = ?, is_transfer = 1 WHERE account_id = ? AND fitid = ?",
+    ).run(utilities, sav.id, "tx-sav-xfer");
+    db.prepare(
+      "UPDATE transactions SET memo = 'Whole Foods Market' WHERE fitid = 'tx-jan-groceries-early'",
+    ).run();
+  } finally {
+    db.close();
+  }
+
+  const started = await startAntibudgetServer({ home: paths.home, port: 0 });
+  try {
+    const acctRes = await fetch(`${started.url}/api/accounts`);
+    assert.equal(acctRes.status, 200);
+    const acctBody = (await acctRes.json()) as { accounts: { acctId: string }[] };
+    assert.deepEqual(
+      acctBody.accounts.map((a) => a.acctId),
+      ["acct-main", "acct-sav"],
+    );
+
+    const allRes = await fetch(`${started.url}/api/transactions`);
+    assert.equal(allRes.status, 200);
+    const allBody = (await allRes.json()) as {
+      transactions: { fitid: string; acctId: string; isTransfer: boolean }[];
+    };
+    assert.ok(allBody.transactions.some((t) => t.fitid === "tx-sav-xfer" && t.isTransfer));
+
+    const qMemoRes = await fetch(`${started.url}/api/transactions?q=Whole+Foods`);
+    assert.equal(qMemoRes.status, 200);
+    assert.deepEqual(
+      ((await qMemoRes.json()) as { transactions: { fitid: string }[] }).transactions.map(
+        (t) => t.fitid,
+      ),
+      ["tx-jan-groceries-early"],
+    );
+
+    const xferOnlyRes = await fetch(
+      `${started.url}/api/transactions?account=acct-sav&month=2026-02&category=Utilities&transfer=only`,
+    );
+    assert.equal(xferOnlyRes.status, 200);
+    assert.deepEqual(
+      ((await xferOnlyRes.json()) as { transactions: { fitid: string }[] }).transactions.map(
+        (t) => t.fitid,
+      ),
+      ["tx-sav-xfer"],
+    );
+
+    const excludeXferRes = await fetch(`${started.url}/api/transactions?transfer=exclude`);
+    assert.equal(excludeXferRes.status, 200);
+    const excludeBody = (await excludeXferRes.json()) as { transactions: { fitid: string }[] };
+    assert.ok(!excludeBody.transactions.some((t) => t.fitid === "tx-sav-xfer"));
+
+    const uncatRes = await fetch(`${started.url}/api/transactions?uncategorized=1`);
+    assert.equal(uncatRes.status, 200);
+    assert.deepEqual(
+      ((await uncatRes.json()) as { transactions: { fitid: string }[] }).transactions.map(
+        (t) => t.fitid,
+      ),
+      ["tx-jan-uncat"],
+    );
+
+    // Re-categorize already-categorized transaction & toggle transfer via HTTP, then undo/redo both
+    const recatRes = await fetch(`${started.url}/api/transactions/category`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        acctId: "acct-main",
+        fitid: "tx-jan-groceries-early",
+        categoryName: "Household",
+      }),
+    });
+    assert.equal(recatRes.status, 200);
+
+    const xferRes = await fetch(`${started.url}/api/transactions/transfer`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        acctId: "acct-main",
+        fitid: "tx-jan-groceries-early",
+        isTransfer: true,
+      }),
+    });
+    assert.equal(xferRes.status, 200);
+
+    const updatedRes = await fetch(`${started.url}/api/transactions?q=Whole+Foods`);
+    const updatedTx = (
+      (await updatedRes.json()) as {
+        transactions: { categoryName: string | null; isManualOverride: boolean; isTransfer: boolean }[];
+      }
+    ).transactions[0];
+    assert.equal(updatedTx.categoryName, "Household");
+    assert.equal(updatedTx.isManualOverride, true);
+    assert.equal(updatedTx.isTransfer, true);
+
+    const undo1 = await fetch(`${started.url}/api/history/undo`, { method: "POST" });
+    assert.equal(undo1.status, 200);
+    const undo2 = await fetch(`${started.url}/api/history/undo`, { method: "POST" });
+    assert.equal(undo2.status, 200);
+    const revertedTx = (
+      (await (await fetch(`${started.url}/api/transactions?q=Whole+Foods`)).json()) as {
+        transactions: { categoryName: string | null; isManualOverride: boolean; isTransfer: boolean }[];
+      }
+    ).transactions[0];
+    assert.equal(revertedTx.categoryName, "Groceries");
+    assert.equal(revertedTx.isManualOverride, false);
+    assert.equal(revertedTx.isTransfer, false);
+
+    const redo1 = await fetch(`${started.url}/api/history/redo`, { method: "POST" });
+    assert.equal(redo1.status, 200);
+    const redo2 = await fetch(`${started.url}/api/history/redo`, { method: "POST" });
+    assert.equal(redo2.status, 200);
+    const redoneTx = (
+      (await (await fetch(`${started.url}/api/transactions?q=Whole+Foods`)).json()) as {
+        transactions: { categoryName: string | null; isTransfer: boolean }[];
+      }
+    ).transactions[0];
+    assert.equal(redoneTx.categoryName, "Household");
+    assert.equal(redoneTx.isTransfer, true);
+
+    // Validation & 404 errors
+    for (const badUrl of [
+      `${started.url}/api/transactions?category=Dining&uncategorized=1`,
+      `${started.url}/api/transactions?month=2026-13`,
+      `${started.url}/api/transactions?month=`,
+      `${started.url}/api/transactions?transfer=bogus`,
+      `${started.url}/api/transactions?uncategorized=maybe`,
+    ]) {
+      assert.equal((await fetch(badUrl)).status, 400);
+    }
+
+    const badTransferRes = await fetch(`${started.url}/api/transactions/transfer`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ acctId: "acct-main", fitid: "tx-jan-groceries", isTransfer: "yes" }),
+    });
+    assert.equal(badTransferRes.status, 400);
+
+    const missingTransferRes = await fetch(`${started.url}/api/transactions/transfer`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ acctId: "acct-main", fitid: "nope", isTransfer: true }),
+    });
+    assert.equal(missingTransferRes.status, 404);
+
+    const triageHtml = await (await fetch(`${started.url}/triage`)).text();
+    assert.match(triageHtml, /data-mode="all"/);
+    assert.match(triageHtml, /id="text-filter"/);
+    assert.match(triageHtml, /id="account-filter"/);
+    assert.match(triageHtml, /id="month-filter"/);
+    assert.match(triageHtml, /id="category-filter"/);
+    assert.match(triageHtml, /id="transfer-filter"/);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      started.server.close((err) => (err ? reject(err) : resolve()));
+    });
+    fs.rmSync(paths.home, { recursive: true, force: true });
+  }
+});

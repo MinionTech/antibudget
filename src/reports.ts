@@ -144,6 +144,28 @@ export interface UncategorizedRow {
   amountCents: number;
 }
 
+export interface TransactionListFilter {
+  q?: string;
+  acctId?: string;
+  month?: string;
+  category?: string;
+  uncategorized?: boolean;
+  transfer?: "all" | "only" | "exclude";
+}
+
+export interface FilteredTransactionRow {
+  acctId: string;
+  accountName: string | null;
+  fitid: string;
+  postedAt: string;
+  payee: string | null;
+  memo: string | null;
+  amountCents: number;
+  categoryName: string | null;
+  isManualOverride: boolean;
+  isTransfer: boolean;
+}
+
 export interface MultiHitRow {
   acctId: string;
   fitid: string;
@@ -652,6 +674,96 @@ export function listUncategorizedTransactions(
   `,
     )
     .all() as unknown as UncategorizedRow[];
+}
+
+/** Query transactions across all categories with optional text, account, month, category, and transfer filters. */
+export function listFilteredTransactions(
+  db: AntibudgetDb,
+  filter: TransactionListFilter = {},
+): FilteredTransactionRow[] {
+  const trimmedCat = filter.category?.trim() || undefined;
+  if (trimmedCat && filter.uncategorized) {
+    throw new InvalidDateRangeError("Cannot filter by both category and uncategorized");
+  }
+
+  const clauses: string[] = [];
+  const params: string[] = [];
+
+  const trimmedQ = filter.q?.trim();
+  if (trimmedQ) {
+    const pattern = likePatternContains(trimmedQ);
+    clauses.push("(t.payee LIKE ? ESCAPE '\\' OR t.memo LIKE ? ESCAPE '\\')");
+    params.push(pattern, pattern);
+  }
+
+  const trimmedAcct = filter.acctId?.trim();
+  if (trimmedAcct) {
+    clauses.push("a.acct_id = ?");
+    params.push(trimmedAcct);
+  }
+
+  const trimmedMonth = filter.month?.trim();
+  if (trimmedMonth) {
+    if (!/^\d{4}-\d{2}$/.test(trimmedMonth)) {
+      throw new InvalidDateRangeError(`Invalid month filter: ${trimmedMonth}`);
+    }
+    const startInclusive = parseDateBound(trimmedMonth, "start");
+    const endExclusive = parseDateBound(trimmedMonth, "end");
+    clauses.push("t.posted_at >= ? AND t.posted_at < ?");
+    params.push(startInclusive, endExclusive);
+  }
+
+  if (filter.uncategorized) {
+    clauses.push("t.category_id IS NULL");
+  } else if (trimmedCat) {
+    clauses.push("c.name = ?");
+    params.push(trimmedCat);
+  }
+
+  if (filter.transfer !== undefined) {
+    if (filter.transfer === "only") {
+      clauses.push("t.is_transfer = 1");
+    } else if (filter.transfer === "exclude") {
+      clauses.push("t.is_transfer = 0");
+    } else if (filter.transfer !== "all") {
+      throw new InvalidDateRangeError(`Invalid transfer filter: ${String(filter.transfer)}`);
+    }
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db
+    .prepare(
+      `
+    SELECT
+      a.acct_id AS acctId,
+      a.name AS accountName,
+      t.fitid AS fitid,
+      t.posted_at AS postedAt,
+      t.payee AS payee,
+      t.memo AS memo,
+      t.amount_cents AS amountCents,
+      c.name AS categoryName,
+      t.is_manual_override AS isManualOverride,
+      t.is_transfer AS isTransfer
+    FROM transactions t
+    JOIN accounts a ON a.id = t.account_id
+    LEFT JOIN categories c ON c.id = t.category_id
+    ${whereSql}
+    ORDER BY t.posted_at DESC, a.acct_id ASC, t.fitid ASC
+  `,
+    )
+    .all(...params) as unknown as Array<
+    Omit<FilteredTransactionRow, "isManualOverride" | "isTransfer"> & {
+      isManualOverride: number;
+      isTransfer: number;
+    }
+  >;
+
+  return rows.map((row) => ({
+    ...row,
+    isManualOverride: row.isManualOverride === 1,
+    isTransfer: row.isTransfer === 1,
+  }));
 }
 
 export function listMultiHitTransactions(

@@ -16,27 +16,60 @@
       </nav>
     </header>
     <p class="status">
-      Tab through rows; change category to save immediately (<kbd>is_manual_override</kbd> set). Use
+      Switch between uncategorized queue and all ledger transactions; change category (<kbd>is_manual_override</kbd> set) or toggle <strong>Transfer</strong> to save immediately. Use
       <strong>Undo</strong> / <strong>Redo</strong> (or <kbd>Ctrl</kbd>+<kbd>Z</kbd>) to reverse mistakes.
     </p>
     <div id="ingest-drop-wrap" hidden></div>
-    <div>
+    <div class="range-controls">
+      <div class="range-presets" role="group" aria-label="View mode">
+        <button type="button" class="mode-btn" data-mode="uncategorized" aria-pressed="true">Uncategorized</button>
+        <button type="button" class="mode-btn" data-mode="all" aria-pressed="false">All transactions</button>
+      </div>
       <div id="history-controls"></div>
+    </div>
+    <div class="filter-bar">
       <label>
-        Payee filter
-        <input type="search" id="payee-filter" placeholder="e.g. amazon" autocomplete="off" />
+        Search
+        <input type="search" id="text-filter" placeholder="payee or memo" autocomplete="off" />
+      </label>
+      <label>
+        Account
+        <select id="account-filter">
+          <option value="">All accounts</option>
+        </select>
+      </label>
+      <label>
+        Month
+        <input type="month" id="month-filter" />
+      </label>
+      <label>
+        Category
+        <select id="category-filter" disabled>
+          <option value="">All categories</option>
+        </select>
+      </label>
+      <label>
+        Transfer
+        <select id="transfer-filter">
+          <option value="all">All</option>
+          <option value="exclude">Exclude transfers</option>
+          <option value="only">Transfers only</option>
+        </select>
       </label>
       <button type="button" id="reload">Reload</button>
+      <button type="button" id="clear-filters">Clear</button>
       <span id="count" class="status"></span>
     </div>
     <table id="triage-table">
       <thead>
         <tr>
           <th>Posted</th>
+          <th>Account</th>
           <th>Payee</th>
           <th>Memo</th>
-          <th>Amount</th>
+          <th class="num">Amount</th>
           <th>Category</th>
+          <th>Transfer</th>
         </tr>
       </thead>
       <tbody id="triage-body"></tbody>

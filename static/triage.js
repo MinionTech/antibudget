@@ -12,18 +12,78 @@ function amountClass(cents) {
 
 /** @type {{ id: number; name: string }[]} */
 let categories = [];
+/** @type {{ acctId: string; name: string | null }[]} */
+let accounts = [];
+/** @type {"uncategorized" | "all"} */
+let currentMode = "uncategorized";
+/** @type {number} */
+let loadGeneration = 0;
 
 async function loadCategories() {
   const res = await fetch("/api/categories");
   if (!res.ok) throw new Error("Failed to load categories");
   const data = await res.json();
-  categories = data.categories;
+  categories = data.categories || [];
+  renderCategoryFilterOptions();
 }
 
-function categorySelect(acctId, fitid, selectedName) {
-  const select = document.createElement("select");
-  select.dataset.acctId = acctId;
-  select.dataset.fitid = fitid;
+async function loadAccounts() {
+  const res = await fetch("/api/accounts");
+  if (!res.ok) throw new Error("Failed to load accounts");
+  const data = await res.json();
+  accounts = data.accounts || [];
+  renderAccountFilterOptions();
+}
+
+function renderAccountFilterOptions() {
+  const select = document.getElementById("account-filter");
+  if (!(select instanceof HTMLSelectElement)) return;
+  const previous = select.value;
+  select.replaceChildren();
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "All accounts";
+  select.appendChild(allOpt);
+  for (const acct of accounts) {
+    const opt = document.createElement("option");
+    opt.value = acct.acctId;
+    opt.textContent = acct.name ? `${acct.name} (${acct.acctId})` : acct.acctId;
+    select.appendChild(opt);
+  }
+  if ([...select.options].some((o) => o.value === previous)) {
+    select.value = previous;
+  }
+}
+
+function renderCategoryFilterOptions() {
+  const select = document.getElementById("category-filter");
+  if (!(select instanceof HTMLSelectElement)) return;
+  const previous = select.value;
+  select.replaceChildren();
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "All categories";
+  select.appendChild(allOpt);
+
+  const uncatOpt = document.createElement("option");
+  uncatOpt.value = "__uncategorized__";
+  uncatOpt.textContent = "(uncategorized)";
+  select.appendChild(uncatOpt);
+
+  for (const cat of categories) {
+    const opt = document.createElement("option");
+    opt.value = cat.name;
+    opt.textContent = cat.name;
+    select.appendChild(opt);
+  }
+  if ([...select.options].some((o) => o.value === previous)) {
+    select.value = previous;
+  }
+}
+
+function populateRowCategorySelect(select, selectedName) {
+  select.replaceChildren();
   const blank = document.createElement("option");
   blank.value = "";
   blank.textContent = "(choose)";
@@ -39,64 +99,206 @@ function categorySelect(acctId, fitid, selectedName) {
   custom.value = "__new__";
   custom.textContent = "New category…";
   select.appendChild(custom);
-  select.addEventListener("change", () => onCategoryChange(select));
+  select.value = selectedName || "";
+}
+
+function categorySelect(acctId, fitid, selectedName) {
+  const select = document.createElement("select");
+  select.dataset.acctId = acctId;
+  select.dataset.fitid = fitid;
+  select.dataset.prevValue = selectedName || "";
+  populateRowCategorySelect(select, selectedName);
+  select.addEventListener("change", () => {
+    void onCategoryChange(select);
+  });
   return select;
 }
 
+function syncRowSelectOptions() {
+  const tbody = document.getElementById("triage-body");
+  if (!tbody) return;
+  for (const sel of tbody.querySelectorAll("select")) {
+    if (!(sel instanceof HTMLSelectElement)) continue;
+    const prev = sel.dataset.prevValue || sel.value;
+    populateRowCategorySelect(sel, prev || null);
+  }
+}
+
+function rowMatchesActiveFilters(updated) {
+  if (currentMode === "uncategorized") {
+    if (updated.categoryName !== undefined && updated.categoryName !== null) {
+      return false;
+    }
+  } else {
+    const catFilter = document.getElementById("category-filter");
+    const selectedCat = catFilter instanceof HTMLSelectElement ? catFilter.value : "";
+    if (updated.categoryName !== undefined) {
+      if (selectedCat === "__uncategorized__" && updated.categoryName !== null) {
+        return false;
+      }
+      if (selectedCat && selectedCat !== "__uncategorized__" && updated.categoryName !== selectedCat) {
+        return false;
+      }
+    }
+  }
+  const transferFilter = document.getElementById("transfer-filter");
+  const selectedTransfer =
+    transferFilter instanceof HTMLSelectElement ? transferFilter.value : "all";
+  if (updated.isTransfer !== undefined) {
+    if (selectedTransfer === "only" && !updated.isTransfer) return false;
+    if (selectedTransfer === "exclude" && updated.isTransfer) return false;
+  }
+  return true;
+}
+
 async function onCategoryChange(select) {
+  const prevValue = select.dataset.prevValue ?? "";
   let name = select.value;
   if (name === "__new__") {
     const entered = window.prompt("Category name");
     if (!entered?.trim()) {
-      select.value = "";
+      select.value = prevValue;
       return;
     }
     name = entered.trim();
   }
-  if (!name) return;
-
-  const body = {
-    acctId: select.dataset.acctId,
-    fitid: select.dataset.fitid,
-    categoryName: name,
-  };
-  const res = await fetch("/api/transactions/category", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    window.alert(err.error ?? "Update failed");
-    select.value = "";
+  if (!name) {
+    select.value = prevValue;
     return;
   }
-  window.dispatchEvent(new CustomEvent("antibudget:history-changed", { detail: { action: "categorize" } }));
-  const row = select.closest("tr");
-  row?.remove();
-  updateCount();
-  void loadCategories().catch(() => {});
+
+  select.disabled = true;
+  try {
+    const res = await fetch("/api/transactions/category", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        acctId: select.dataset.acctId,
+        fitid: select.dataset.fitid,
+        categoryName: name,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      window.alert(err.error ?? "Update failed");
+      select.value = prevValue;
+      return;
+    }
+    select.dataset.prevValue = name;
+    if (!rowMatchesActiveFilters({ categoryName: name })) {
+      select.closest("tr")?.remove();
+      updateCount();
+    }
+    window.dispatchEvent(
+      new CustomEvent("antibudget:history-changed", {
+        detail: { action: "categorize", source: "row" },
+      }),
+    );
+    void loadCategories()
+      .then(() => syncRowSelectOptions())
+      .catch(() => {});
+  } catch (err) {
+    window.alert(String(err));
+    select.value = prevValue;
+  } finally {
+    select.disabled = false;
+  }
+}
+
+function transferCheckbox(acctId, fitid, isTransfer) {
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.checked = Boolean(isTransfer);
+  input.dataset.acctId = acctId;
+  input.dataset.fitid = fitid;
+  input.setAttribute("aria-label", `Transfer for ${fitid}`);
+  input.addEventListener("change", () => {
+    void onTransferToggle(input);
+  });
+  return input;
+}
+
+async function onTransferToggle(input) {
+  const nextChecked = input.checked;
+  input.disabled = true;
+  try {
+    const res = await fetch("/api/transactions/transfer", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        acctId: input.dataset.acctId,
+        fitid: input.dataset.fitid,
+        isTransfer: nextChecked,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      window.alert(err.error ?? "Transfer toggle failed");
+      input.checked = !nextChecked;
+      return;
+    }
+    if (!rowMatchesActiveFilters({ isTransfer: nextChecked })) {
+      input.closest("tr")?.remove();
+      updateCount();
+    }
+    window.dispatchEvent(
+      new CustomEvent("antibudget:history-changed", {
+        detail: { action: "transfer", source: "row" },
+      }),
+    );
+  } catch (err) {
+    window.alert(String(err));
+    input.checked = !nextChecked;
+  } finally {
+    input.disabled = false;
+  }
 }
 
 function updateCount() {
   const tbody = document.getElementById("triage-body");
   const count = document.getElementById("count");
-  const n =
-    tbody?.querySelectorAll("tr:not([data-placeholder])").length ?? 0;
-  if (count) count.textContent = `${n} uncategorized`;
+  const n = tbody?.querySelectorAll("tr:not([data-placeholder])").length ?? 0;
+  if (count) {
+    count.textContent = currentMode === "uncategorized" ? `${n} uncategorized` : `${n} matching`;
+  }
 }
 
-/** @type {number} */
-let loadGeneration = 0;
+function readActiveFilters() {
+  const textEl = document.getElementById("text-filter");
+  const acctEl = document.getElementById("account-filter");
+  const monthEl = document.getElementById("month-filter");
+  const catEl = document.getElementById("category-filter");
+  const transferEl = document.getElementById("transfer-filter");
 
-function emptyUncategorizedMessage(payeeFilter, transactionCount) {
-  if (payeeFilter) {
-    return "No uncategorized transactions match this payee filter.";
+  const q = textEl instanceof HTMLInputElement ? textEl.value.trim() : "";
+  const acctId = acctEl instanceof HTMLSelectElement ? acctEl.value : "";
+  const month = monthEl instanceof HTMLInputElement ? monthEl.value.trim() : "";
+  const category = catEl instanceof HTMLSelectElement ? catEl.value : "";
+  const transfer = transferEl instanceof HTMLSelectElement ? transferEl.value : "all";
+
+  return { q, acctId, month, category, transfer };
+}
+
+function hasActiveFilter(filters) {
+  return Boolean(
+    filters.q ||
+      filters.acctId ||
+      filters.month ||
+      (currentMode === "all" && filters.category) ||
+      (filters.transfer && filters.transfer !== "all"),
+  );
+}
+
+function emptyTransactionsMessage(filters, transactionCount) {
+  if (hasActiveFilter(filters)) {
+    return "No transactions match the selected filters.";
   }
   if (transactionCount === 0) {
     return "No transactions yet. Drop .ofx or .qfx exports above to import, then triage here.";
   }
-  return "No uncategorized transactions — everything in the ledger is categorized.";
+  return currentMode === "uncategorized"
+    ? "No uncategorized transactions — everything in the ledger is categorized."
+    : "No transactions to show.";
 }
 
 async function ledgerTransactionCount() {
@@ -119,14 +321,41 @@ async function syncEmptyLedgerDropZone(transactionCount) {
   }
 }
 
+function setMode(mode) {
+  currentMode = mode === "all" ? "all" : "uncategorized";
+  for (const btn of document.querySelectorAll(".mode-btn")) {
+    if (!(btn instanceof HTMLButtonElement)) continue;
+    btn.setAttribute("aria-pressed", btn.dataset.mode === currentMode ? "true" : "false");
+  }
+  const catFilter = document.getElementById("category-filter");
+  if (catFilter instanceof HTMLSelectElement) {
+    catFilter.disabled = currentMode === "uncategorized";
+  }
+}
+
 async function loadTransactions() {
   const generation = ++loadGeneration;
-  const filter = document.getElementById("payee-filter");
+  const filters = readActiveFilters();
   const params = new URLSearchParams();
-  const q = filter instanceof HTMLInputElement ? filter.value.trim() : "";
-  if (q) params.set("payee", q);
-  const res = await fetch(`/api/transactions/uncategorized?${params}`);
-  if (!res.ok) throw new Error("Failed to load transactions");
+  if (filters.q) params.set("q", filters.q);
+  if (filters.acctId) params.set("account", filters.acctId);
+  if (filters.month) params.set("month", filters.month);
+  if (currentMode === "uncategorized") {
+    params.set("uncategorized", "1");
+  } else if (filters.category === "__uncategorized__") {
+    params.set("uncategorized", "1");
+  } else if (filters.category) {
+    params.set("category", filters.category);
+  }
+  if (filters.transfer && filters.transfer !== "all") {
+    params.set("transfer", filters.transfer);
+  }
+
+  const res = await fetch(`/api/transactions?${params.toString()}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error ?? "Failed to load transactions");
+  }
   const data = await res.json();
   if (generation !== loadGeneration) {
     return;
@@ -134,14 +363,16 @@ async function loadTransactions() {
   const tbody = document.getElementById("triage-body");
   if (!tbody) return;
   tbody.replaceChildren();
-  if (data.transactions.length === 0) {
+
+  const rows = data.transactions || [];
+  if (rows.length === 0) {
     const tr = document.createElement("tr");
     tr.dataset.placeholder = "true";
     const td = document.createElement("td");
-    td.colSpan = 5;
+    td.colSpan = 7;
     td.className = "status";
-    if (q) {
-      td.textContent = emptyUncategorizedMessage(q, 0);
+    if (hasActiveFilter(filters)) {
+      td.textContent = emptyTransactionsMessage(filters, 0);
     } else {
       const transactionCount = await ledgerTransactionCount();
       if (generation !== loadGeneration) {
@@ -155,38 +386,67 @@ async function loadTransactions() {
       }
       td.textContent =
         transactionCount === null
-          ? "No uncategorized transactions to show."
-          : emptyUncategorizedMessage(null, transactionCount);
+          ? "No transactions to show."
+          : emptyTransactionsMessage(filters, transactionCount);
     }
     tr.appendChild(td);
     tbody.appendChild(tr);
     updateCount();
     return;
   }
+
   const wrap = document.getElementById("ingest-drop-wrap");
   if (wrap) wrap.hidden = true;
-  for (const tx of data.transactions) {
+
+  for (const tx of rows) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${tx.postedAt.slice(0, 10)}</td>
-      <td>${escapeHtml(tx.payee ?? "")}</td>
-      <td>${escapeHtml(tx.memo ?? "")}</td>
-      <td class="${amountClass(tx.amountCents)}">${formatCents(tx.amountCents)}</td>
-    `;
-    const td = document.createElement("td");
-    td.appendChild(categorySelect(tx.acctId, tx.fitid, null));
-    tr.appendChild(td);
+
+    const postedTd = document.createElement("td");
+    postedTd.textContent = tx.postedAt.slice(0, 10);
+    tr.appendChild(postedTd);
+
+    const acctTd = document.createElement("td");
+    acctTd.textContent = tx.accountName || tx.acctId;
+    tr.appendChild(acctTd);
+
+    const payeeTd = document.createElement("td");
+    payeeTd.textContent = tx.payee ?? "";
+    tr.appendChild(payeeTd);
+
+    const memoTd = document.createElement("td");
+    memoTd.textContent = tx.memo ?? "";
+    tr.appendChild(memoTd);
+
+    const amtTd = document.createElement("td");
+    amtTd.className = `num ${amountClass(tx.amountCents)}`;
+    amtTd.textContent = formatCents(tx.amountCents);
+    tr.appendChild(amtTd);
+
+    const catTd = document.createElement("td");
+    catTd.appendChild(categorySelect(tx.acctId, tx.fitid, tx.categoryName ?? null));
+    tr.appendChild(catTd);
+
+    const transferTd = document.createElement("td");
+    transferTd.className = "transfer-cell";
+    transferTd.appendChild(transferCheckbox(tx.acctId, tx.fitid, tx.isTransfer));
+    tr.appendChild(transferTd);
+
     tbody.appendChild(tr);
   }
   updateCount();
 }
 
-function escapeHtml(text) {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+function clearFilters() {
+  const textEl = document.getElementById("text-filter");
+  const acctEl = document.getElementById("account-filter");
+  const monthEl = document.getElementById("month-filter");
+  const catEl = document.getElementById("category-filter");
+  const transferEl = document.getElementById("transfer-filter");
+  if (textEl instanceof HTMLInputElement) textEl.value = "";
+  if (acctEl instanceof HTMLSelectElement) acctEl.value = "";
+  if (monthEl instanceof HTMLInputElement) monthEl.value = "";
+  if (catEl instanceof HTMLSelectElement) catEl.value = "";
+  if (transferEl instanceof HTMLSelectElement) transferEl.value = "all";
 }
 
 async function init() {
@@ -195,28 +455,57 @@ async function init() {
   if (historyMount) {
     mountHistoryControls(historyMount);
   }
-  await loadCategories();
+  setMode("uncategorized");
+  await Promise.all([loadCategories(), loadAccounts()]);
   await loadTransactions();
+
+  for (const btn of document.querySelectorAll(".mode-btn")) {
+    btn.addEventListener("click", () => {
+      if (!(btn instanceof HTMLButtonElement)) return;
+      setMode(btn.dataset.mode);
+      void loadTransactions().catch((err) => window.alert(String(err)));
+    });
+  }
+
   document.getElementById("reload")?.addEventListener("click", () => {
-    void loadTransactions();
+    void loadTransactions().catch((err) => window.alert(String(err)));
   });
-  document.getElementById("payee-filter")?.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") void loadTransactions();
+
+  document.getElementById("clear-filters")?.addEventListener("click", () => {
+    clearFilters();
+    void loadTransactions().catch((err) => window.alert(String(err)));
   });
+
+  document.getElementById("text-filter")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      void loadTransactions().catch((err) => window.alert(String(err)));
+    }
+  });
+
+  for (const id of ["account-filter", "month-filter", "category-filter", "transfer-filter"]) {
+    document.getElementById(id)?.addEventListener("change", () => {
+      void loadTransactions().catch((err) => window.alert(String(err)));
+    });
+  }
+
   window.addEventListener("antibudget:ingested", (ev) => {
     const failed = ev.detail?.errors ?? 0;
     if (failed > 0) {
       window.alert(`${failed} file(s) failed to import. Other files were imported.`);
     }
-    void loadCategories()
+    void Promise.all([loadCategories(), loadAccounts()])
       .then(() => loadTransactions())
       .catch((err) => {
         console.error(err);
         window.alert(String(err));
       });
   });
-  window.addEventListener("antibudget:history-changed", () => {
-    void loadCategories()
+
+  window.addEventListener("antibudget:history-changed", (ev) => {
+    if (ev.detail?.source === "row") {
+      return;
+    }
+    void Promise.all([loadCategories(), loadAccounts()])
       .then(() => loadTransactions())
       .catch((err) => {
         console.error(err);

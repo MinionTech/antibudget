@@ -17,17 +17,22 @@ import {
   redoLedgerMutation,
   undoLedgerMutation,
 } from "./history.js";
-import { setManualTransactionCategoryInDb } from "./manual.js";
+import {
+  setManualTransactionCategoryInDb,
+  setManualTransactionTransferInDb,
+} from "./manual.js";
 import {
   categoryBreakdown,
   incomeExpenseCategoryMatrix,
   InvalidDateRangeError,
   listCategoryTransactions,
+  listFilteredTransactions,
   listUncategorizedTransactions,
   monthlyCategoryRollup,
   monthlyIncomeExpenseSeries,
   monthlyNetWorthSeries,
   type DateRangeFilter,
+  type TransactionListFilter,
 } from "./reports.js";
 
 const MAX_JSON_BODY_BYTES = 65_536;
@@ -121,6 +126,10 @@ export function handleGetLedgerMeta(ctx: ApiContext): unknown {
   return withDb(ctx, (db) => ({ transactionCount: countTransactions(db) }));
 }
 
+export function handleGetAccounts(ctx: ApiContext): unknown {
+  return withDb(ctx, (db) => ({ accounts: listAccountBalances(db) }));
+}
+
 export function handleGetUncategorized(
   ctx: ApiContext,
   query: URLSearchParams,
@@ -129,6 +138,64 @@ export function handleGetUncategorized(
   return withDb(ctx, (db) => ({
     transactions: listUncategorizedTransactions(db, payee),
   }));
+}
+
+export function handleGetTransactions(
+  ctx: ApiContext,
+  query: URLSearchParams,
+): unknown {
+  const q = query.get("q")?.trim() || undefined;
+  const acctId = query.get("account")?.trim() || undefined;
+  let month: string | undefined;
+  if (query.has("month")) {
+    const rawMonth = query.get("month")?.trim() ?? "";
+    if (!rawMonth) {
+      throw new ApiError(400, "month must be YYYY-MM");
+    }
+    month = rawMonth;
+  }
+  const category = query.get("category")?.trim() || undefined;
+
+  let uncategorized: boolean | undefined;
+  if (query.has("uncategorized")) {
+    const rawUncat = query.get("uncategorized")?.trim().toLowerCase() ?? "";
+    if (rawUncat === "1" || rawUncat === "true") {
+      uncategorized = true;
+    } else if (rawUncat === "0" || rawUncat === "false") {
+      uncategorized = false;
+    } else {
+      throw new ApiError(400, "uncategorized must be 1, 0, true, or false");
+    }
+  }
+
+  let transfer: TransactionListFilter["transfer"];
+  if (query.has("transfer")) {
+    const rawTransfer = query.get("transfer")?.trim().toLowerCase() ?? "";
+    if (rawTransfer !== "all" && rawTransfer !== "only" && rawTransfer !== "exclude") {
+      throw new ApiError(400, "transfer must be all, only, or exclude");
+    }
+    transfer = rawTransfer;
+  }
+
+  return withDb(ctx, (db) => {
+    try {
+      return {
+        transactions: listFilteredTransactions(db, {
+          q,
+          acctId,
+          month,
+          category,
+          uncategorized,
+          transfer,
+        }),
+      };
+    } catch (err) {
+      if (err instanceof InvalidDateRangeError) {
+        throw new ApiError(400, err.message);
+      }
+      throw err;
+    }
+  });
 }
 
 export interface SetCategoryBody {
@@ -180,6 +247,58 @@ export function handleSetTransactionCategory(
       acctId: body.acctId,
       fitid: body.fitid,
       categoryName: body.categoryName,
+    };
+  });
+}
+
+export interface SetTransferBody {
+  acctId: string;
+  fitid: string;
+  isTransfer: boolean;
+}
+
+function parseSetTransferBody(body: unknown): SetTransferBody {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new ApiError(400, "JSON object body required");
+  }
+  const record = body as Record<string, unknown>;
+  if (typeof record.acctId !== "string" || typeof record.fitid !== "string") {
+    throw new ApiError(400, "acctId and fitid must be strings");
+  }
+  if (typeof record.isTransfer !== "boolean") {
+    throw new ApiError(400, "isTransfer must be a boolean");
+  }
+  const acctId = record.acctId.trim();
+  const fitid = record.fitid.trim();
+  if (!acctId || !fitid) {
+    throw new ApiError(400, "acctId and fitid are required");
+  }
+  return { acctId, fitid, isTransfer: record.isTransfer };
+}
+
+export function handleSetTransactionTransfer(
+  ctx: ApiContext,
+  body: SetTransferBody,
+): unknown {
+  return withDb(ctx, (db) => {
+    try {
+      setManualTransactionTransferInDb(db, body);
+    } catch (err) {
+      if (err instanceof Error) {
+        if (err.message.startsWith("Unknown account:")) {
+          throw new ApiError(404, err.message);
+        }
+        if (err.message.startsWith("Transaction not found:")) {
+          throw new ApiError(404, err.message);
+        }
+      }
+      throw err;
+    }
+    return {
+      updated: true,
+      acctId: body.acctId,
+      fitid: body.fitid,
+      isTransfer: body.isTransfer,
     };
   });
 }
@@ -376,6 +495,9 @@ export function handleApiRequest(
     if (method === "GET" && pathname === "/api/categories") {
       return { status: 200, body: handleGetCategories(ctx) };
     }
+    if (method === "GET" && pathname === "/api/accounts") {
+      return { status: 200, body: handleGetAccounts(ctx) };
+    }
     if (method === "GET" && pathname === "/api/ledger/meta") {
       return { status: 200, body: handleGetLedgerMeta(ctx) };
     }
@@ -383,6 +505,9 @@ export function handleApiRequest(
       assertSafeMutationRequest(req);
       const body = await handleIngestUpload(ctx.paths, req);
       return { status: 200, body };
+    }
+    if (method === "GET" && pathname === "/api/transactions") {
+      return { status: 200, body: handleGetTransactions(ctx, query) };
     }
     if (method === "GET" && pathname === "/api/transactions/uncategorized") {
       return { status: 200, body: handleGetUncategorized(ctx, query) };
@@ -416,6 +541,12 @@ export function handleApiRequest(
       const raw = await readJsonBody<unknown>(req);
       const body = parseSetCategoryBody(raw);
       return { status: 200, body: handleSetTransactionCategory(ctx, body) };
+    }
+    if (method === "PUT" && pathname === "/api/transactions/transfer") {
+      assertSafeMutationRequest(req);
+      const raw = await readJsonBody<unknown>(req);
+      const body = parseSetTransferBody(raw);
+      return { status: 200, body: handleSetTransactionTransfer(ctx, body) };
     }
     if (method === "GET" && pathname === "/api/history/status") {
       return { status: 200, body: handleGetHistoryStatus(ctx) };

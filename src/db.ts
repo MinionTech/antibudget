@@ -422,6 +422,24 @@ export function setTransactionCategoryManual(
   return result.changes > 0;
 }
 
+export function setTransactionTransfer(
+  db: AntibudgetDb,
+  accountId: number,
+  fitid: string,
+  isTransfer: boolean,
+): boolean {
+  const result = db
+    .prepare(
+      `
+    UPDATE transactions
+    SET is_transfer = ?
+    WHERE account_id = ? AND fitid = ?
+  `,
+    )
+    .run(isTransfer ? 1 : 0, accountId, fitid);
+  return result.changes > 0;
+}
+
 export interface InsertTransactionHistoryInput extends InsertTransactionInput {
   categoryId: number | null;
   isManualOverride: boolean;
