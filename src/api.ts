@@ -7,6 +7,7 @@ import {
   listAccountBalances,
   listCategories,
   openDatabase,
+  setAccountName,
 } from "./db.js";
 import { handleIngestUpload } from "./upload.js";
 import type { AntibudgetDb } from "./db.js";
@@ -25,6 +26,7 @@ import {
   listUncategorizedTransactions,
   monthlyCategoryRollup,
   monthlyIncomeExpenseSeries,
+  monthlyNetWorthSeries,
   type DateRangeFilter,
 } from "./reports.js";
 
@@ -321,12 +323,45 @@ export function handleGetNetWorth(ctx: ApiContext): unknown {
     return {
       totalCents: withBalance.length > 0 ? totalCents : null,
       accounts,
+      history: monthlyNetWorthSeries(db),
       ageOfMoney: {
         available: false,
         reason:
           "Age of Money needs a rolling inflow/outflow model; deferred until balance history is richer.",
       },
     };
+  });
+}
+
+function parseSetAccountNameBody(raw: unknown): { acctId: string; name: string | null } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "Request body must be a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const acctId = typeof obj.acctId === "string" ? obj.acctId.trim() : "";
+  if (!acctId) {
+    throw new ApiError(400, "acctId must be a non-empty string");
+  }
+  if (obj.name !== null && typeof obj.name !== "string") {
+    throw new ApiError(400, "name must be a string or null");
+  }
+  const trimmedName = obj.name === null ? null : obj.name.trim() || null;
+  if (trimmedName !== null && trimmedName.length > 100) {
+    throw new ApiError(400, "name must be 100 characters or fewer");
+  }
+  return { acctId, name: trimmedName };
+}
+
+export function handleSetAccountName(
+  ctx: ApiContext,
+  body: { acctId: string; name: string | null },
+): unknown {
+  return withDb(ctx, (db) => {
+    const updated = setAccountName(db, body.acctId, body.name);
+    if (!updated) {
+      throw new ApiError(404, `Account not found: ${body.acctId}`);
+    }
+    return { ok: true, acctId: body.acctId, name: body.name };
   });
 }
 
@@ -369,6 +404,12 @@ export function handleApiRequest(
     }
     if (method === "GET" && pathname === "/api/reports/net-worth") {
       return { status: 200, body: handleGetNetWorth(ctx) };
+    }
+    if (method === "PUT" && pathname === "/api/accounts/name") {
+      assertSafeMutationRequest(req);
+      const raw = await readJsonBody<unknown>(req);
+      const body = parseSetAccountNameBody(raw);
+      return { status: 200, body: handleSetAccountName(ctx, body) };
     }
     if (method === "PUT" && pathname === "/api/transactions/category") {
       assertSafeMutationRequest(req);

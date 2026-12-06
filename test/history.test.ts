@@ -12,7 +12,13 @@ import {
   handleUndo,
 } from "../src/api.js";
 import { resolvePaths } from "../src/config.js";
-import { countTransactions, listAllTransactions, openDatabase, insertTransactionFromHistory } from "../src/db.js";
+import {
+  countTransactions,
+  insertTransactionFromHistory,
+  listAccountBalanceHistory,
+  listAllTransactions,
+  openDatabase,
+} from "../src/db.js";
 import {
   getHistoryStatus,
   redoLedgerMutation,
@@ -218,4 +224,90 @@ test("undo ingest restores rule categorization on pre-existing transactions", ()
   const afterRedo = listAllTransactions(db).find((t) => t.fitid === amazon!.fitid);
   assert.equal(afterRedo?.categoryName, "Shopping");
   db.close();
+});
+
+test("undo and redo ingest restore multi-snapshot account_balance_snapshots history", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-history-snap-"));
+  try {
+    const paths = resolvePaths({ home: tmpHome, createDirs: true });
+    openDatabase(paths.dbPath).close();
+
+    const janPath = path.join(paths.inbox, "jan.ofx");
+    fs.writeFileSync(
+      janPath,
+      [
+        "OFXHEADER:100",
+        "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+        "<BANKACCTFROM><ACCTID>snap-chk</ACCTID></BANKACCTFROM>",
+        "<BANKTRANLIST>",
+        "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20260110<TRNAMT>1000.00<FITID>jan-1<NAME>PAY</STMTTRN>",
+        "</BANKTRANLIST>",
+        "<LEDGERBAL><BALAMT>1000.00<DTASOF>20260131</LEDGERBAL>",
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+      ].join("\n"),
+    );
+    ingestOfxPaths({ paths, recordHistory: true });
+
+    const febPath = path.join(paths.inbox, "feb.ofx");
+    fs.writeFileSync(
+      febPath,
+      [
+        "OFXHEADER:100",
+        "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+        "<BANKACCTFROM><ACCTID>snap-chk</ACCTID></BANKACCTFROM>",
+        "<BANKTRANLIST>",
+        "<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260210<TRNAMT>-200.00<FITID>feb-1<NAME>RENT</STMTTRN>",
+        "</BANKTRANLIST>",
+        "<LEDGERBAL><BALAMT>800.00<DTASOF>20260228</LEDGERBAL>",
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+      ].join("\n"),
+    );
+    ingestOfxPaths({ paths, recordHistory: true });
+
+    const db = openDatabase(paths.dbPath);
+    try {
+      assert.deepEqual(listAccountBalanceHistory(db), [
+        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 80_000, asOf: "2026-02-28T00:00:00.000Z" },
+      ]);
+
+      // Unrecorded ingest must be preserved when undoing earlier recorded ingests
+      const marPath = path.join(paths.inbox, "mar.ofx");
+      fs.writeFileSync(
+        marPath,
+        [
+          "OFXHEADER:100",
+          "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+          "<BANKACCTFROM><ACCTID>snap-chk</ACCTID></BANKACCTFROM>",
+          "<BANKTRANLIST></BANKTRANLIST>",
+          "<LEDGERBAL><BALAMT>950.00<DTASOF>20260331</LEDGERBAL>",
+          "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        ].join("\n"),
+      );
+      ingestOfxPaths({ paths, db, recordHistory: false });
+
+      undoLedgerMutation(db);
+      assert.deepEqual(listAccountBalanceHistory(db), [
+        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 95_000, asOf: "2026-03-31T00:00:00.000Z" },
+      ]);
+
+      undoLedgerMutation(db);
+      assert.deepEqual(listAccountBalanceHistory(db), [
+        { acctId: "snap-chk", balanceCents: 95_000, asOf: "2026-03-31T00:00:00.000Z" },
+      ]);
+
+      redoLedgerMutation(db);
+      redoLedgerMutation(db);
+      assert.deepEqual(listAccountBalanceHistory(db), [
+        { acctId: "snap-chk", balanceCents: 100_000, asOf: "2026-01-31T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 80_000, asOf: "2026-02-28T00:00:00.000Z" },
+        { acctId: "snap-chk", balanceCents: 95_000, asOf: "2026-03-31T00:00:00.000Z" },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

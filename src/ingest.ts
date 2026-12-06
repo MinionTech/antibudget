@@ -12,8 +12,12 @@ import {
   loadStoredTransactionRows,
   openDatabase,
   runInTransaction,
+  setAccountLedgerBalance,
+  syncAccountLedgerBalanceFromSnapshots,
   transactionKeyString,
   upsertAccount,
+  upsertAccountBalanceSnapshot,
+  type AccountBalanceSnapshotDelta,
   type AntibudgetDb,
   type TransactionKey,
 } from "./db.js";
@@ -151,6 +155,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
     let transactionsSkipped = 0;
     const recordHistory = options.recordHistory !== false;
     const accountBalancesBefore = recordHistory ? listAccountBalanceSnapshots(db) : null;
+    const snapshotDeltas = new Map<string, AccountBalanceSnapshotDelta>();
     const insertedKeys: TransactionKey[] = [];
     let ingestError: unknown;
     let historyError: unknown;
@@ -161,7 +166,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
       for (const filePath of files) {
         const statements = parseOfxFileStatements(filePath);
         const before = countTransactions(db);
-        ingestParsedStatements(db, statements, insertedKeys);
+        ingestParsedStatements(db, statements, insertedKeys, snapshotDeltas);
         const after = countTransactions(db);
         const inserted = after - before;
         transactionsInserted += inserted;
@@ -182,6 +187,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
         try {
           const rows = loadStoredTransactionRows(db, insertedKeys);
           const accountBalancesAfter = listAccountBalanceSnapshots(db);
+          const balanceSnapshotChanges = [...snapshotDeltas.values()];
           const excludeKeys = new Set(
             insertedKeys.map((key) => transactionKeyString(key.accountId, key.fitid)),
           );
@@ -195,6 +201,7 @@ export function ingestOfxPaths(options: IngestOptions = {}): IngestResult {
               accountBalancesBefore,
               accountBalancesAfter,
               categoryChanges,
+              balanceSnapshotChanges,
             );
           });
         } catch (error) {
@@ -252,18 +259,30 @@ function resolveIngestFiles(
   return [resolved];
 }
 
+function mergeSnapshotDelta(
+  target: Map<string, AccountBalanceSnapshotDelta>,
+  delta: AccountBalanceSnapshotDelta,
+): void {
+  const deltaKey = `${delta.acctId}\0${delta.asOf}`;
+  const existing = target.get(deltaKey);
+  if (existing) {
+    existing.afterCents = delta.afterCents;
+  } else {
+    target.set(deltaKey, delta);
+  }
+}
+
 function ingestParsedStatements(
   db: AntibudgetDb,
   statements: ParsedOfxStatement[],
   insertedKeys: TransactionKey[],
+  snapshotDeltas: Map<string, AccountBalanceSnapshotDelta>,
 ): void {
+  const fileInsertedKeys: TransactionKey[] = [];
+  const fileDeltas = new Map<string, AccountBalanceSnapshotDelta>();
   runInTransaction(db, () => {
     for (const parsed of statements) {
-      const account = upsertAccount(
-        db,
-        parsed.account.acctId,
-        parsed.account.ledgerBalanceCents,
-      );
+      const account = upsertAccount(db, parsed.account.acctId, null);
 
       for (const tx of parsed.transactions) {
         const inserted = insertTransactionIgnore(db, {
@@ -275,11 +294,54 @@ function ingestParsedStatements(
           memo: tx.memo,
         });
         if (inserted) {
-          insertedKeys.push({ accountId: account.id, fitid: tx.fitid });
+          fileInsertedKeys.push({ accountId: account.id, fitid: tx.fitid });
+        }
+      }
+
+      if (parsed.account.ledgerBalanceCents !== null) {
+        let asOf = parsed.account.ledgerBalanceAsOf;
+        if (!asOf && parsed.transactions.length > 0) {
+          let latestMs: number | null = null;
+          for (const tx of parsed.transactions) {
+            const ms = Date.parse(tx.postedAt);
+            if (Number.isFinite(ms) && (latestMs === null || ms > latestMs)) {
+              latestMs = ms;
+            }
+          }
+          if (latestMs !== null) {
+            asOf = new Date(latestMs).toISOString();
+          }
+        }
+        if (asOf !== null) {
+          const beforeCents = upsertAccountBalanceSnapshot(
+            db,
+            account.id,
+            parsed.account.ledgerBalanceCents,
+            asOf,
+          );
+          mergeSnapshotDelta(fileDeltas, {
+            acctId: parsed.account.acctId,
+            asOf,
+            beforeCents,
+            afterCents: parsed.account.ledgerBalanceCents,
+          });
+          syncAccountLedgerBalanceFromSnapshots(db, account.id);
+        } else {
+          // Only update ledger_balance_cents when no dated snapshot exists; avoid synthesizing wall-clock history.
+          const hasSnapshot = syncAccountLedgerBalanceFromSnapshots(db, account.id);
+          if (!hasSnapshot) {
+            setAccountLedgerBalance(db, parsed.account.acctId, parsed.account.ledgerBalanceCents);
+          }
         }
       }
     }
   });
+  for (const key of fileInsertedKeys) {
+    insertedKeys.push(key);
+  }
+  for (const delta of fileDeltas.values()) {
+    mergeSnapshotDelta(snapshotDeltas, delta);
+  }
 }
 
 function archiveFile(filePath: string, archiveDir: string): void {

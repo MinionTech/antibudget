@@ -75,6 +75,66 @@ export interface MonthlyCashflowRow {
   netCents: number;
 }
 
+export interface NetWorthHistoryAccount {
+  acctId: string;
+  name: string | null;
+  balanceCents: number;
+  asOf: string;
+}
+
+export interface NetWorthHistoryPoint {
+  month: string;
+  totalCents: number;
+  accounts: NetWorthHistoryAccount[];
+}
+
+/** Compute carry-forward monthly Net Worth snapshots from stored account balance history. */
+export function monthlyNetWorthSeries(db: AntibudgetDb): NetWorthHistoryPoint[] {
+  const rows = db
+    .prepare(
+      `
+    SELECT
+      a.acct_id AS acctId,
+      a.name AS name,
+      s.balance_cents AS balanceCents,
+      s.as_of AS asOf
+    FROM account_balance_snapshots s
+    JOIN accounts a ON a.id = s.account_id
+    ORDER BY s.as_of ASC, s.id ASC
+  `,
+    )
+    .all() as unknown as NetWorthHistoryAccount[];
+
+  if (rows.length === 0) {
+    return [];
+  }
+
+  const latestByAcct = new Map<string, NetWorthHistoryAccount>();
+  const points: NetWorthHistoryPoint[] = [];
+  let currentMonth = rows[0].asOf.slice(0, 7);
+
+  const flushMonth = (month: string): void => {
+    const accounts = [...latestByAcct.values()]
+      .sort((a, b) => a.acctId.localeCompare(b.acctId))
+      .map((a) => ({ ...a }));
+    const totalCents = accounts.reduce((sum, a) => sum + a.balanceCents, 0);
+    points.push({ month, totalCents, accounts });
+  };
+
+  for (const row of rows) {
+    const month = row.asOf.slice(0, 7);
+    const targetOrd = monthOrdinal(month);
+    while (monthOrdinal(currentMonth) < targetOrd) {
+      flushMonth(currentMonth);
+      currentMonth = addCalendarMonths(currentMonth, 1);
+    }
+    latestByAcct.set(row.acctId, row);
+  }
+  flushMonth(currentMonth);
+
+  return points;
+}
+
 export interface UncategorizedRow {
   acctId: string;
   fitid: string;

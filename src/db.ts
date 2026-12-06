@@ -44,6 +44,17 @@ CREATE TABLE IF NOT EXISTS ledger_history_cursor (
   cursor_id INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS account_balance_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL,
+  balance_cents INTEGER NOT NULL,
+  as_of TEXT NOT NULL,
+  UNIQUE(account_id, as_of),
+  FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_balance_snapshots_as_of ON account_balance_snapshots (as_of);
+
 INSERT OR IGNORE INTO ledger_history_cursor (singleton, cursor_id) VALUES (1, 0);
 `;
 
@@ -51,6 +62,7 @@ export type AntibudgetDb = DatabaseSync;
 
 export function openDatabase(dbPath: string): AntibudgetDb {
   const db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = DELETE;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA_SQL);
@@ -145,18 +157,164 @@ export interface AccountBalanceRow {
   acctId: string;
   name: string | null;
   ledgerBalanceCents: number | null;
+  balanceAsOf: string | null;
 }
 
 export function listAccountBalances(db: AntibudgetDb): AccountBalanceRow[] {
-  return db
+  const rows = db
     .prepare(
       `
-    SELECT acct_id AS acctId, name, ledger_balance_cents AS ledgerBalanceCents
-    FROM accounts
-    ORDER BY acct_id
+    SELECT
+      a.acct_id AS acctId,
+      a.name,
+      a.ledger_balance_cents AS ledgerBalanceCents,
+      (
+        SELECT s.as_of
+        FROM account_balance_snapshots s
+        WHERE s.account_id = a.id
+        ORDER BY s.as_of DESC, s.id DESC
+        LIMIT 1
+      ) AS balanceAsOf
+    FROM accounts a
+    ORDER BY a.acct_id
   `,
     )
     .all() as unknown as AccountBalanceRow[];
+  return rows.map((r) => ({ ...r }));
+}
+
+export interface AccountBalanceHistoryEntry {
+  acctId: string;
+  balanceCents: number;
+  asOf: string;
+}
+
+export interface AccountBalanceSnapshotDelta {
+  acctId: string;
+  asOf: string;
+  beforeCents: number | null;
+  afterCents: number | null;
+}
+
+export function upsertAccountBalanceSnapshot(
+  db: AntibudgetDb,
+  accountId: number,
+  balanceCents: number,
+  asOf: string,
+): number | null {
+  const existing = db
+    .prepare(
+      "SELECT balance_cents AS balanceCents FROM account_balance_snapshots WHERE account_id = ? AND as_of = ?",
+    )
+    .get(accountId, asOf) as unknown as { balanceCents: number } | undefined;
+  db.prepare(
+    `
+    INSERT INTO account_balance_snapshots (account_id, balance_cents, as_of)
+    VALUES (?, ?, ?)
+    ON CONFLICT(account_id, as_of) DO UPDATE SET balance_cents = excluded.balance_cents
+  `,
+  ).run(accountId, balanceCents, asOf);
+  return existing?.balanceCents ?? null;
+}
+
+/** Sync accounts.ledger_balance_cents to the latest stored snapshot for the account; returns true if a snapshot existed. */
+export function syncAccountLedgerBalanceFromSnapshots(
+  db: AntibudgetDb,
+  accountId: number,
+): boolean {
+  const latest = db
+    .prepare(
+      `
+    SELECT balance_cents AS balanceCents
+    FROM account_balance_snapshots
+    WHERE account_id = ?
+    ORDER BY as_of DESC, id DESC
+    LIMIT 1
+  `,
+    )
+    .get(accountId) as unknown as { balanceCents: number } | undefined;
+  if (!latest) {
+    return false;
+  }
+  db.prepare("UPDATE accounts SET ledger_balance_cents = ? WHERE id = ?").run(
+    latest.balanceCents,
+    accountId,
+  );
+  return true;
+}
+
+export function applyAccountBalanceSnapshotDeltas(
+  db: AntibudgetDb,
+  deltas: AccountBalanceSnapshotDelta[],
+  direction: "backward" | "forward",
+): void {
+  const findAcct = db.prepare("SELECT id FROM accounts WHERE acct_id = ?");
+  const delStmt = db.prepare(
+    "DELETE FROM account_balance_snapshots WHERE account_id = ? AND as_of = ?",
+  );
+  const upsertStmt = db.prepare(
+    `
+    INSERT INTO account_balance_snapshots (account_id, balance_cents, as_of)
+    VALUES (?, ?, ?)
+    ON CONFLICT(account_id, as_of) DO UPDATE SET balance_cents = excluded.balance_cents
+  `,
+  );
+  const items = direction === "backward" ? [...deltas].reverse() : deltas;
+  for (const delta of items) {
+    const acct = findAcct.get(delta.acctId) as unknown as { id: number } | undefined;
+    if (!acct) {
+      continue;
+    }
+    const target = direction === "backward" ? delta.beforeCents : delta.afterCents;
+    if (target === null) {
+      delStmt.run(acct.id, delta.asOf);
+    } else {
+      upsertStmt.run(acct.id, target, delta.asOf);
+    }
+  }
+}
+
+export function listAccountBalanceHistory(db: AntibudgetDb): AccountBalanceHistoryEntry[] {
+  const rows = db
+    .prepare(
+      `
+    SELECT a.acct_id AS acctId, s.balance_cents AS balanceCents, s.as_of AS asOf
+    FROM account_balance_snapshots s
+    JOIN accounts a ON a.id = s.account_id
+    ORDER BY s.as_of ASC, s.id ASC
+  `,
+    )
+    .all() as unknown as AccountBalanceHistoryEntry[];
+  return rows.map((r) => ({ ...r }));
+}
+
+export function replaceAccountBalanceHistory(
+  db: AntibudgetDb,
+  entries: AccountBalanceHistoryEntry[],
+): void {
+  db.prepare("DELETE FROM account_balance_snapshots").run();
+  const findAcct = db.prepare("SELECT id FROM accounts WHERE acct_id = ?");
+  const insert = db.prepare(
+    "INSERT INTO account_balance_snapshots (account_id, balance_cents, as_of) VALUES (?, ?, ?)",
+  );
+  for (const entry of entries) {
+    const acct = findAcct.get(entry.acctId) as unknown as { id: number } | undefined;
+    if (acct) {
+      insert.run(acct.id, entry.balanceCents, entry.asOf);
+    }
+  }
+}
+
+export function setAccountName(
+  db: AntibudgetDb,
+  acctId: string,
+  name: string | null,
+): boolean {
+  const normalized = name?.trim() || null;
+  const result = db
+    .prepare("UPDATE accounts SET name = ? WHERE acct_id = ?")
+    .run(normalized, acctId);
+  return result.changes > 0;
 }
 
 export interface AccountBalanceSnapshot {

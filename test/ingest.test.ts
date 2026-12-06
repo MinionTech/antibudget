@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { resolvePaths } from "../src/config.js";
-import { countTransactions, listAccountBalances, openDatabase } from "../src/db.js";
+import { countTransactions, listAccountBalanceHistory, listAccountBalances, openDatabase } from "../src/db.js";
 import { ingestOfxPaths, listOfxFiles, expandTilde, resolveIngestUserPath, pathContainsGlob } from "../src/ingest.js";
 import {
   decodeOfxBuffer,
@@ -571,5 +571,119 @@ test("parseOfxFile, parseOfxFileStatements, and ingestOfxPaths decode CHARSET:12
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(exportDir, { recursive: true, force: true });
+  }
+});
+
+test("parseOfxContent extracts LEDGERBAL DTASOF without bleeding from AVAILBAL", () => {
+  const sgmlWithAvail = [
+    "OFXHEADER:100",
+    "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+    "<BANKACCTFROM><ACCTID>chk-dtasof</ACCTID></BANKACCTFROM>",
+    "<BANKTRANLIST></BANKTRANLIST>",
+    "<LEDGERBAL><BALAMT>450.25</BALAMT><DTASOF>20260215120000[-5:EST]</LEDGERBAL>",
+    "<AVAILBAL><BALAMT>400.00<DTASOF>20260216120000</AVAILBAL>",
+    "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+  ].join("\n");
+  const parsedWithDt = parseOfxContent(sgmlWithAvail);
+  assert.equal(parsedWithDt.account.ledgerBalanceCents, 45_025);
+  assert.equal(parsedWithDt.account.ledgerBalanceAsOf, "2026-02-15T17:00:00.000Z");
+
+  const sgmlFracEarly = [
+    "OFXHEADER:100",
+    "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+    "<BANKACCTFROM><ACCTID>frac-chk</ACCTID></BANKACCTFROM>",
+    "<BANKTRANLIST></BANKTRANLIST>",
+    "<LEDGERBAL><BALAMT>111.00<DTASOF>20260215120000.100</LEDGERBAL>",
+    "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+  ].join("\n");
+  const sgmlFracLate = sgmlFracEarly.replace("111.00", "222.00").replace(".100", ".900");
+  assert.equal(parseOfxContent(sgmlFracEarly).account.ledgerBalanceAsOf, "2026-02-15T12:00:00.100Z");
+  assert.equal(parseOfxContent(sgmlFracLate).account.ledgerBalanceAsOf, "2026-02-15T12:00:00.900Z");
+
+  const sgmlNoLedgerDt = [
+    "OFXHEADER:100",
+    "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+    "<BANKACCTFROM><ACCTID>chk-nodtasof</ACCTID></BANKACCTFROM>",
+    "<BANKTRANLIST></BANKTRANLIST>",
+    "<LEDGERBAL><BALAMT>100.00",
+    "<AVAILBAL><BALAMT>90.00<DTASOF>20260220",
+    "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+  ].join("\n");
+  const parsedNoDt = parseOfxContent(sgmlNoLedgerDt);
+  assert.equal(parsedNoDt.account.ledgerBalanceCents, 10_000);
+  assert.equal(parsedNoDt.account.ledgerBalanceAsOf, null);
+
+  const xmlWithDt = `<?xml version="1.0" encoding="UTF-8"?><OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS><CCACCTFROM><ACCTID>cc-dt</ACCTID></CCACCTFROM><BANKTRANLIST></BANKTRANLIST><LEDGERBAL><BALAMT>-75.10</BALAMT><DTASOF>20260301</DTASOF></LEDGERBAL></CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>`;
+  const parsedXml = parseOfxContent(xmlWithDt);
+  assert.equal(parsedXml.account.ledgerBalanceCents, -7_510);
+  assert.equal(parsedXml.account.ledgerBalanceAsOf, "2026-03-01T00:00:00.000Z");
+
+  const xmlEmptyDt = `<?xml version="1.0" encoding="UTF-8"?><OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKACCTFROM><ACCTID>chk-empty-dt</ACCTID></BANKACCTFROM><BANKTRANLIST></BANKTRANLIST><LEDGERBAL><BALAMT>50.00</BALAMT><DTASOF></DTASOF></LEDGERBAL></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+  const parsedEmptyDt = parseOfxContent(xmlEmptyDt);
+  assert.equal(parsedEmptyDt.account.ledgerBalanceCents, 5_000);
+  assert.equal(parsedEmptyDt.account.ledgerBalanceAsOf, null);
+});
+
+test("out-of-order OFX ingestion keeps chronologically latest ledger balance", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-outoforder-"));
+  try {
+    const paths = resolvePaths({ home: tmpHome, createDirs: true });
+    openDatabase(paths.dbPath).close();
+
+    // Alphabetically feb.ofx runs before jan.ofx in the inbox
+    fs.writeFileSync(
+      path.join(paths.inbox, "feb.ofx"),
+      [
+        "OFXHEADER:100",
+        "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+        "<BANKACCTFROM><ACCTID>oo-chk</ACCTID></BANKACCTFROM>",
+        "<BANKTRANLIST></BANKTRANLIST>",
+        "<LEDGERBAL><BALAMT>800.00<DTASOF>20260228</LEDGERBAL>",
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(paths.inbox, "jan.ofx"),
+      [
+        "OFXHEADER:100",
+        "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+        "<BANKACCTFROM><ACCTID>oo-chk</ACCTID></BANKACCTFROM>",
+        "<BANKTRANLIST></BANKTRANLIST>",
+        "<LEDGERBAL><BALAMT>1000.00<DTASOF>20260131</LEDGERBAL>",
+        "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+      ].join("\n"),
+    );
+    ingestOfxPaths({ paths });
+
+    const db = openDatabase(paths.dbPath);
+    try {
+      const balances = listAccountBalances(db);
+      assert.equal(balances.length, 1);
+      assert.equal(balances[0].ledgerBalanceCents, 80_000);
+      assert.equal(balances[0].balanceAsOf, "2026-02-28T00:00:00.000Z");
+
+      // Statement missing both DTASOF and transactions must not synthesize a wall-clock snapshot
+      fs.writeFileSync(
+        path.join(paths.inbox, "nodates.ofx"),
+        [
+          "OFXHEADER:100",
+          "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>",
+          "<BANKACCTFROM><ACCTID>nodate-chk</ACCTID></BANKACCTFROM>",
+          "<BANKTRANLIST></BANKTRANLIST>",
+          "<LEDGERBAL><BALAMT>500.00</LEDGERBAL>",
+          "</STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        ].join("\n"),
+      );
+      ingestOfxPaths({ paths, db });
+      const histForNoDate = listAccountBalanceHistory(db).filter((h) => h.acctId === "nodate-chk");
+      assert.equal(histForNoDate.length, 0);
+      const noDateAcct = listAccountBalances(db).find((a) => a.acctId === "nodate-chk");
+      assert.equal(noDateAcct?.ledgerBalanceCents, 50_000);
+      assert.equal(noDateAcct?.balanceAsOf, null);
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });

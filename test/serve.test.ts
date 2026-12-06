@@ -21,6 +21,7 @@ import {
   listCategories,
   openDatabase,
   upsertAccount,
+  upsertAccountBalanceSnapshot,
 } from "../src/db.js";
 import { ingestOfxPaths } from "../src/ingest.js";
 import {
@@ -643,5 +644,93 @@ test("GET /api/reports/income-expense supports all, windowed months, and 400 val
     await new Promise<void>((resolve, reject) => {
       started.server.close((err) => (err ? reject(err) : resolve()));
     });
+  }
+});
+
+test("GET /api/reports/net-worth and PUT /api/accounts/name return account balances, carry-forward history, and UI markup", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-networth-"));
+  try {
+    const paths = resolvePaths({ home: tmpHome, createDirs: true });
+    const db = openDatabase(paths.dbPath);
+    try {
+      const chk = upsertAccount(db, "chk-01", 150_000);
+      const sav = upsertAccount(db, "sav-01", 500_000);
+      upsertAccountBalanceSnapshot(db, chk.id, 100_000, "2026-01-31T00:00:00.000Z");
+      upsertAccountBalanceSnapshot(db, sav.id, 500_000, "2026-03-10T00:00:00.000Z");
+      upsertAccountBalanceSnapshot(db, chk.id, 150_000, "2026-03-01T00:00:00.000Z");
+    } finally {
+      db.close();
+    }
+
+    const started = await startAntibudgetServer({ home: paths.home, port: 0 });
+    try {
+      const renameRes = await fetch(`${started.url}/api/accounts/name`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ acctId: "chk-01", name: "Main Checking" }),
+      });
+      assert.equal(renameRes.status, 200);
+
+      const nwRes = await fetch(`${started.url}/api/reports/net-worth`);
+      assert.equal(nwRes.status, 200);
+      const nw = (await nwRes.json()) as {
+        totalCents: number;
+        accounts: {
+          acctId: string;
+          name: string | null;
+          ledgerBalanceCents: number | null;
+          balanceAsOf: string | null;
+        }[];
+        history: { month: string; totalCents: number; accounts: { acctId: string }[] }[];
+      };
+      assert.equal(nw.totalCents, 650_000);
+      const chkRow = nw.accounts.find((a) => a.acctId === "chk-01");
+      assert.equal(chkRow?.name, "Main Checking");
+      assert.equal(chkRow?.balanceAsOf, "2026-03-01T00:00:00.000Z");
+
+      // Includes carried-forward gap month 2026-02 between 2026-01 and 2026-03
+      assert.deepEqual(
+        nw.history.map((p) => ({ month: p.month, totalCents: p.totalCents })),
+        [
+          { month: "2026-01", totalCents: 100_000 },
+          { month: "2026-02", totalCents: 100_000 },
+          { month: "2026-03", totalCents: 650_000 },
+        ],
+      );
+
+      const clearRes = await fetch(`${started.url}/api/accounts/name`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ acctId: "chk-01", name: "   " }),
+      });
+      assert.equal(clearRes.status, 200);
+      assert.equal(((await clearRes.json()) as { name: string | null }).name, null);
+
+      const missingRes = await fetch(`${started.url}/api/accounts/name`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ acctId: "missing-acct", name: "Foo" }),
+      });
+      assert.equal(missingRes.status, 404);
+
+      const badRes = await fetch(`${started.url}/api/accounts/name`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ acctId: "", name: 123 }),
+      });
+      assert.equal(badRes.status, 400);
+
+      const htmlRes = await fetch(`${started.url}/reflection`);
+      assert.equal(htmlRes.status, 200);
+      const html = await htmlRes.text();
+      assert.match(html, /id="account-balances-table"/);
+      assert.match(html, /id="net-worth-history"/);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        started.server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
