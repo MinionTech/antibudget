@@ -22,6 +22,8 @@ let loadGeneration = 0;
 let loadsInFlight = 0;
 /** @type {number} */
 let categoriesGeneration = 0;
+/** @type {number} */
+let accountsGeneration = 0;
 
 async function loadCategories() {
   const generation = ++categoriesGeneration;
@@ -37,11 +39,23 @@ async function loadCategories() {
 }
 
 async function loadAccounts() {
+  const generation = ++accountsGeneration;
   const res = await fetch("/api/accounts");
   if (!res.ok) throw new Error("Failed to load accounts");
   const data = await res.json();
+  if (generation !== accountsGeneration) {
+    return false;
+  }
   accounts = data.accounts || [];
   renderAccountFilterOptions();
+  return true;
+}
+
+function loadAccountsSafe() {
+  return loadAccounts().catch((err) => {
+    console.error(err);
+    return false;
+  });
 }
 
 function renderAccountFilterOptions() {
@@ -171,12 +185,14 @@ function rowMatchesActiveFilters(updated) {
   return true;
 }
 
-function invalidatePendingLoads() {
+function reconcileAfterRowEdit(el) {
   const hadPending = loadsInFlight > 0;
   loadGeneration += 1;
-  if (hadPending) {
+  if (hadPending || !el.isConnected) {
     void loadTransactions().catch(() => {});
+    return true;
   }
+  return false;
 }
 
 async function onCategoryChange(select) {
@@ -213,8 +229,8 @@ async function onCategoryChange(select) {
       return;
     }
     select.dataset.prevValue = name;
-    invalidatePendingLoads();
-    if (!rowMatchesActiveFilters({ categoryName: name })) {
+    const reloaded = reconcileAfterRowEdit(select);
+    if (!reloaded && !rowMatchesActiveFilters({ categoryName: name })) {
       select.closest("tr")?.remove();
       updateCount();
     }
@@ -268,8 +284,8 @@ async function onTransferToggle(input) {
       input.checked = !nextChecked;
       return;
     }
-    invalidatePendingLoads();
-    if (!rowMatchesActiveFilters({ isTransfer: nextChecked })) {
+    const reloaded = reconcileAfterRowEdit(input);
+    if (!reloaded && !rowMatchesActiveFilters({ isTransfer: nextChecked })) {
       input.closest("tr")?.remove();
       updateCount();
     }
@@ -387,6 +403,9 @@ async function loadTransactions() {
 
     const res = await fetch(`/api/transactions?${params.toString()}`);
     if (!res.ok) {
+      if (generation !== loadGeneration) {
+        return;
+      }
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error ?? "Failed to load transactions");
     }
@@ -493,7 +512,8 @@ async function init() {
     mountHistoryControls(historyMount);
   }
   setMode("uncategorized");
-  await Promise.all([loadCategories(), loadAccounts()]);
+  await loadCategories();
+  void loadAccountsSafe();
   await loadTransactions();
 
   for (const btn of document.querySelectorAll(".mode-btn")) {
@@ -505,6 +525,7 @@ async function init() {
   }
 
   document.getElementById("reload")?.addEventListener("click", () => {
+    void loadAccountsSafe();
     void loadTransactions().catch((err) => window.alert(String(err)));
   });
 
@@ -530,7 +551,8 @@ async function init() {
     if (failed > 0) {
       window.alert(`${failed} file(s) failed to import. Other files were imported.`);
     }
-    void Promise.all([loadCategories(), loadAccounts()])
+    void loadAccountsSafe();
+    void loadCategories()
       .then(() => loadTransactions())
       .catch((err) => {
         console.error(err);
@@ -542,7 +564,8 @@ async function init() {
     if (ev.detail?.source === "row") {
       return;
     }
-    void Promise.all([loadCategories(), loadAccounts()])
+    void loadAccountsSafe();
+    void loadCategories()
       .then(() => loadTransactions())
       .catch((err) => {
         console.error(err);
