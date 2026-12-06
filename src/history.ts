@@ -234,6 +234,13 @@ function syncAccountsForIngestRedo(
 function eventLabel(kind: HistoryKind, payload: CategoryHistoryPayload | IngestHistoryPayload): string {
   if (kind === "category") {
     const p = payload as CategoryHistoryPayload;
+    if (
+      (p.before.isTransfer !== p.after.isTransfer ||
+        (p.before.isTransferManual ?? false) !== (p.after.isTransferManual ?? false)) &&
+      p.before.categoryId === p.after.categoryId
+    ) {
+      return `Transfer toggle (${p.fitid})`;
+    }
     return `Category change (${p.fitid})`;
   }
   const p = payload as IngestHistoryPayload;
@@ -258,7 +265,8 @@ export function recordCategoryHistory(
   if (
     before.categoryId === after.categoryId &&
     before.isManualOverride === after.isManualOverride &&
-    before.isTransfer === after.isTransfer
+    before.isTransfer === after.isTransfer &&
+    (before.isTransferManual ?? false) === (after.isTransferManual ?? false)
   ) {
     return;
   }

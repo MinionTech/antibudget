@@ -73,7 +73,7 @@ export function categorizeTransactions(options: CategorizeOptions = {}): Categor
         continue;
       }
       const categoryId = getOrCreateCategory(db, match.rule.category);
-      const needsTransfer = match.rule.markTransfer === true;
+      const needsTransfer = match.rule.markTransfer === true && !tx.isTransferManual;
       if (tx.categoryId === categoryId && (!needsTransfer || tx.isTransfer)) {
         continue;
       }
@@ -81,11 +81,13 @@ export function categorizeTransactions(options: CategorizeOptions = {}): Categor
         categoryId: tx.categoryId,
         isManualOverride: tx.isManualOverride,
         isTransfer: tx.isTransfer,
+        isTransferManual: tx.isTransferManual,
       };
       const after = {
         categoryId,
         isManualOverride: false,
         isTransfer: needsTransfer ? true : tx.isTransfer,
+        isTransferManual: tx.isTransferManual,
       };
       categoryChanges.push({
         accountId: tx.accountId,

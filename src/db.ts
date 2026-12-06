@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS transactions (
   category_id INTEGER,
   is_manual_override INTEGER NOT NULL DEFAULT 0 CHECK (is_manual_override IN (0, 1)),
   is_transfer INTEGER NOT NULL DEFAULT 0 CHECK (is_transfer IN (0, 1)),
+  is_transfer_manual INTEGER NOT NULL DEFAULT 0 CHECK (is_transfer_manual IN (0, 1)),
   imported_at TEXT NOT NULL DEFAULT (datetime('now')),
   PRIMARY KEY (account_id, fitid),
   FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
@@ -66,6 +67,12 @@ export function openDatabase(dbPath: string): AntibudgetDb {
   db.exec("PRAGMA journal_mode = DELETE;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA_SQL);
+  const cols = db.prepare("PRAGMA table_info(transactions)").all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === "is_transfer_manual")) {
+    db.exec(
+      "ALTER TABLE transactions ADD COLUMN is_transfer_manual INTEGER NOT NULL DEFAULT 0 CHECK (is_transfer_manual IN (0, 1));",
+    );
+  }
   return db;
 }
 
@@ -366,6 +373,7 @@ export interface TransactionRow {
   categoryName: string | null;
   isManualOverride: boolean;
   isTransfer: boolean;
+  isTransferManual: boolean;
 }
 
 export function listAllTransactions(db: AntibudgetDb): TransactionRow[] {
@@ -383,7 +391,8 @@ export function listAllTransactions(db: AntibudgetDb): TransactionRow[] {
       t.category_id AS categoryId,
       c.name AS categoryName,
       t.is_manual_override AS isManualOverride,
-      t.is_transfer AS isTransfer
+      t.is_transfer AS isTransfer,
+      t.is_transfer_manual AS isTransferManual
     FROM transactions t
     JOIN accounts a ON a.id = t.account_id
     LEFT JOIN categories c ON c.id = t.category_id
@@ -391,9 +400,10 @@ export function listAllTransactions(db: AntibudgetDb): TransactionRow[] {
   `,
     )
     .all() as unknown as Array<
-    Omit<TransactionRow, "isManualOverride" | "isTransfer"> & {
+    Omit<TransactionRow, "isManualOverride" | "isTransfer" | "isTransferManual"> & {
       isManualOverride: number;
       isTransfer: number;
+      isTransferManual: number;
     }
   >;
 
@@ -401,6 +411,7 @@ export function listAllTransactions(db: AntibudgetDb): TransactionRow[] {
     ...row,
     isManualOverride: row.isManualOverride === 1,
     isTransfer: row.isTransfer === 1,
+    isTransferManual: row.isTransferManual === 1,
   }));
 }
 
@@ -422,10 +433,29 @@ export function setTransactionCategoryManual(
   return result.changes > 0;
 }
 
+export function setTransactionTransfer(
+  db: AntibudgetDb,
+  accountId: number,
+  fitid: string,
+  isTransfer: boolean,
+): boolean {
+  const result = db
+    .prepare(
+      `
+    UPDATE transactions
+    SET is_transfer = ?, is_transfer_manual = 1
+    WHERE account_id = ? AND fitid = ?
+  `,
+    )
+    .run(isTransfer ? 1 : 0, accountId, fitid);
+  return result.changes > 0;
+}
+
 export interface InsertTransactionHistoryInput extends InsertTransactionInput {
   categoryId: number | null;
   isManualOverride: boolean;
   isTransfer: boolean;
+  isTransferManual?: boolean;
 }
 
 /** Re-insert a transaction with classification (ingest redo). */
@@ -436,11 +466,12 @@ export function insertTransactionFromHistory(
   const categoryId = tx.categoryId ?? null;
   const isManualOverride = tx.isManualOverride === true;
   const isTransfer = tx.isTransfer === true;
+  const isTransferManual = tx.isTransferManual === true;
   const stmt = db.prepare(`
     INSERT OR IGNORE INTO transactions (
       account_id, fitid, fitid_hash, amount_cents, posted_at, payee, memo,
-      category_id, is_manual_override, is_transfer
-    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+      category_id, is_manual_override, is_transfer, is_transfer_manual
+    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const result = stmt.run(
     tx.accountId,
@@ -452,6 +483,7 @@ export function insertTransactionFromHistory(
     categoryId,
     isManualOverride ? 1 : 0,
     isTransfer ? 1 : 0,
+    isTransferManual ? 1 : 0,
   );
   return result.changes > 0;
 }
@@ -460,6 +492,7 @@ export interface TransactionClassification {
   categoryId: number | null;
   isManualOverride: boolean;
   isTransfer: boolean;
+  isTransferManual?: boolean;
 }
 
 export function getTransactionClassification(
@@ -473,7 +506,8 @@ export function getTransactionClassification(
     SELECT
       category_id AS categoryId,
       is_manual_override AS isManualOverride,
-      is_transfer AS isTransfer
+      is_transfer AS isTransfer,
+      is_transfer_manual AS isTransferManual
     FROM transactions
     WHERE account_id = ? AND fitid = ?
   `,
@@ -483,6 +517,7 @@ export function getTransactionClassification(
         categoryId: number | null;
         isManualOverride: number;
         isTransfer: number;
+        isTransferManual: number;
       }
     | undefined;
   if (!row) {
@@ -492,6 +527,7 @@ export function getTransactionClassification(
     categoryId: row.categoryId,
     isManualOverride: row.isManualOverride === 1,
     isTransfer: row.isTransfer === 1,
+    isTransferManual: row.isTransferManual === 1,
   };
 }
 
@@ -508,7 +544,8 @@ export function restoreTransactionClassification(
     SET
       category_id = ?,
       is_manual_override = ?,
-      is_transfer = ?
+      is_transfer = ?,
+      is_transfer_manual = ?
     WHERE account_id = ? AND fitid = ?
   `,
     )
@@ -516,6 +553,7 @@ export function restoreTransactionClassification(
       state.categoryId,
       state.isManualOverride ? 1 : 0,
       state.isTransfer ? 1 : 0,
+      state.isTransferManual ? 1 : 0,
       accountId,
       fitid,
     );
@@ -558,16 +596,18 @@ export function loadStoredTransactionRows(
       memo,
       category_id AS categoryId,
       is_manual_override AS isManualOverride,
-      is_transfer AS isTransfer
+      is_transfer AS isTransfer,
+      is_transfer_manual AS isTransferManual
     FROM transactions
     WHERE account_id = ? AND fitid = ?
   `);
   const rows: StoredTransactionRow[] = [];
   for (const key of keys) {
     const row = stmt.get(key.accountId, key.fitid) as unknown as
-      | (Omit<StoredTransactionRow, "isManualOverride" | "isTransfer"> & {
+      | (Omit<StoredTransactionRow, "isManualOverride" | "isTransfer" | "isTransferManual"> & {
           isManualOverride: number;
           isTransfer: number;
+          isTransferManual: number;
         })
       | undefined;
     if (!row) {
@@ -577,6 +617,7 @@ export function loadStoredTransactionRows(
       ...row,
       isManualOverride: row.isManualOverride === 1,
       isTransfer: row.isTransfer === 1,
+      isTransferManual: row.isTransferManual === 1,
     });
   }
   return rows;
@@ -606,7 +647,8 @@ export function listTransactionClassificationSnapshots(
       fitid,
       category_id AS categoryId,
       is_manual_override AS isManualOverride,
-      is_transfer AS isTransfer
+      is_transfer AS isTransfer,
+      is_transfer_manual AS isTransferManual
     FROM transactions
   `,
     )
@@ -615,6 +657,7 @@ export function listTransactionClassificationSnapshots(
       categoryId: number | null;
       isManualOverride: number;
       isTransfer: number;
+      isTransferManual: number;
     }
   >;
   return rows.map((row) => ({
@@ -624,6 +667,7 @@ export function listTransactionClassificationSnapshots(
       categoryId: row.categoryId,
       isManualOverride: row.isManualOverride === 1,
       isTransfer: row.isTransfer === 1,
+      isTransferManual: row.isTransferManual === 1,
     },
   }));
 }
@@ -659,7 +703,7 @@ export function applyCategoryFromRules(
     UPDATE transactions
     SET
       category_id = ?,
-      is_transfer = CASE WHEN ? = 1 THEN 1 ELSE is_transfer END
+      is_transfer = CASE WHEN ? = 1 AND is_transfer_manual = 0 THEN 1 ELSE is_transfer END
     WHERE account_id = ? AND fitid = ? AND is_manual_override = 0
   `);
   let changed = 0;
