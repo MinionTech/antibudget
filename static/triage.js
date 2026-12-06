@@ -185,14 +185,16 @@ function rowMatchesActiveFilters(updated) {
   return true;
 }
 
-function reconcileAfterRowEdit(el) {
+function reconcileAfterRowEdit(el, updated) {
   const hadPending = loadsInFlight > 0;
   loadGeneration += 1;
+  if (el.isConnected && !rowMatchesActiveFilters(updated)) {
+    el.closest("tr")?.remove();
+    updateCount();
+  }
   if (hadPending || !el.isConnected) {
     void loadTransactions().catch(() => {});
-    return true;
   }
-  return false;
 }
 
 async function onCategoryChange(select) {
@@ -229,11 +231,7 @@ async function onCategoryChange(select) {
       return;
     }
     select.dataset.prevValue = name;
-    const reloaded = reconcileAfterRowEdit(select);
-    if (!reloaded && !rowMatchesActiveFilters({ categoryName: name })) {
-      select.closest("tr")?.remove();
-      updateCount();
-    }
+    reconcileAfterRowEdit(select, { categoryName: name });
     window.dispatchEvent(
       new CustomEvent("antibudget:history-changed", {
         detail: { action: "categorize", source: "row" },
@@ -284,11 +282,7 @@ async function onTransferToggle(input) {
       input.checked = !nextChecked;
       return;
     }
-    const reloaded = reconcileAfterRowEdit(input);
-    if (!reloaded && !rowMatchesActiveFilters({ isTransfer: nextChecked })) {
-      input.closest("tr")?.remove();
-      updateCount();
-    }
+    reconcileAfterRowEdit(input, { isTransfer: nextChecked });
     window.dispatchEvent(
       new CustomEvent("antibudget:history-changed", {
         detail: { action: "transfer", source: "row" },
