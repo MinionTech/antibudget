@@ -279,7 +279,7 @@ export interface AppendPayeeRuleResult {
   alreadyExists: boolean;
   rulesCount: number;
   rule: CategorizationRule;
-  shadowedByCategory?: string;
+  possibleOverlapCategory?: string;
 }
 
 function isSameSimplePayeeRule(existing: CategorizationRule, candidate: AppendPayeeRuleInput): boolean {
@@ -365,21 +365,25 @@ export function appendPayeeRule(
   fs.writeFileSync(tmpPath, nextYaml, "utf8");
   fs.renameSync(tmpPath, rulesPath);
 
-  const earlierMatch = findFirstMatchingRule(existingRules.rules, {
-    payee: payeeContains,
-    memo: null,
-    amountCents: 0,
-  });
-  const shadowedByCategory =
-    earlierMatch && earlierMatch.rule.category !== category
-      ? earlierMatch.rule.category
-      : undefined;
+  const upperPayee = payeeContains.toUpperCase();
+  const overlappingRule = existingRules.rules.find(
+    (rule) =>
+      rule.category !== category &&
+      rule.payeeContains !== undefined &&
+      !rule.payeeRegex &&
+      !rule.memoContains &&
+      !rule.memoRegex &&
+      !rule.amountSign &&
+      (upperPayee.includes(rule.payeeContains.toUpperCase()) ||
+        rule.payeeContains.toUpperCase().includes(upperPayee)),
+  );
+  const possibleOverlapCategory = overlappingRule?.category;
 
   return {
     added: true,
     alreadyExists: false,
     rulesCount: roundTrip.rules.length,
     rule: candidate,
-    ...(shadowedByCategory ? { shadowedByCategory } : {}),
+    ...(possibleOverlapCategory ? { possibleOverlapCategory } : {}),
   };
 }

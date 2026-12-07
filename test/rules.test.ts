@@ -71,12 +71,12 @@ test("appendPayeeRule appends to existing rules.yaml preserving comments and exi
     assert.equal(dup.alreadyExists, true);
     assert.equal(dup.rulesCount, 2);
 
-    const shadowed = appendPayeeRule(rulesPath, {
+    const overlap = appendPayeeRule(rulesPath, {
       category: "Specialty",
       payeeContains: "WHOLE FOODS",
     });
-    assert.equal(shadowed.added, true);
-    assert.equal(shadowed.shadowedByCategory, "Groceries");
+    assert.equal(overlap.added, true);
+    assert.equal(overlap.possibleOverlapCategory, "Groceries");
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

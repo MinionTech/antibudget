@@ -410,9 +410,9 @@ async function onSaveRuleClick(btn) {
     if (btn.dataset.saveGeneration !== String(requestGen) || currentCategory !== category) {
       return;
     }
-    if (data.shadowedByCategory) {
-      btn.textContent = "Saved (shadowed)";
-      btn.title = `Saved, but an earlier rule (${data.shadowedByCategory}) matches this payee first in rules.yaml`;
+    if (data.possibleOverlapCategory) {
+      btn.textContent = "Saved (overlap)";
+      btn.title = `Saved, but an earlier rule (${data.possibleOverlapCategory}) may match first in rules.yaml`;
     } else {
       btn.textContent = data.alreadyExists ? "Exists" : "Saved";
     }

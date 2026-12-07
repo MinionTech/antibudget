@@ -58,64 +58,71 @@ export function categorizeTransactions(options: CategorizeOptions = {}): Categor
       };
     }
 
-    const transactions = listAllTransactions(db);
-    const updates: ApplyCategoryUpdate[] = [];
-    const categoryChanges: IngestCategoryChange[] = [];
-
-    for (const tx of transactions) {
-      if (tx.isManualOverride) {
-        continue;
-      }
-      const match = findFirstMatchingRule(rulesFile.rules, {
-        payee: tx.payee,
-        memo: tx.memo,
-        amountCents: tx.amountCents,
-      });
-      if (!match) {
-        continue;
-      }
-      const categoryId = getOrCreateCategory(db, match.rule.category);
-      const needsTransfer = match.rule.markTransfer === true && !tx.isTransferManual;
-      if (tx.categoryId === categoryId && (!needsTransfer || tx.isTransfer)) {
-        continue;
-      }
-      const before = {
-        categoryId: tx.categoryId,
-        isManualOverride: tx.isManualOverride,
-        isTransfer: tx.isTransfer,
-        isTransferManual: tx.isTransferManual,
-      };
-      const after = {
-        categoryId,
-        isManualOverride: false,
-        isTransfer: needsTransfer ? true : tx.isTransfer,
-        isTransferManual: tx.isTransferManual,
-      };
-      categoryChanges.push({
-        accountId: tx.accountId,
-        fitid: tx.fitid,
-        before,
-        after,
-      });
-      updates.push({
-        accountId: tx.accountId,
-        fitid: tx.fitid,
-        categoryId,
-        markTransfer: match.rule.markTransfer === true,
-      });
-    }
-
+    let rulesLoaded = 0;
+    let transactionsConsidered = 0;
     let transactionsUpdated = 0;
+    let categoryChanges: IngestCategoryChange[] = [];
+
     runInTransaction(db, () => {
+      const transactions = listAllTransactions(db);
+      rulesLoaded = rulesFile.rules.length;
+      transactionsConsidered = transactions.length;
+      const updates: ApplyCategoryUpdate[] = [];
+      const changes: IngestCategoryChange[] = [];
+
+      for (const tx of transactions) {
+        if (tx.isManualOverride) {
+          continue;
+        }
+        const match = findFirstMatchingRule(rulesFile.rules, {
+          payee: tx.payee,
+          memo: tx.memo,
+          amountCents: tx.amountCents,
+        });
+        if (!match) {
+          continue;
+        }
+        const categoryId = getOrCreateCategory(db, match.rule.category);
+        const needsTransfer = match.rule.markTransfer === true && !tx.isTransferManual;
+        if (tx.categoryId === categoryId && (!needsTransfer || tx.isTransfer)) {
+          continue;
+        }
+        const before = {
+          categoryId: tx.categoryId,
+          isManualOverride: tx.isManualOverride,
+          isTransfer: tx.isTransfer,
+          isTransferManual: tx.isTransferManual,
+        };
+        const after = {
+          categoryId,
+          isManualOverride: false,
+          isTransfer: needsTransfer ? true : tx.isTransfer,
+          isTransferManual: tx.isTransferManual,
+        };
+        changes.push({
+          accountId: tx.accountId,
+          fitid: tx.fitid,
+          before,
+          after,
+        });
+        updates.push({
+          accountId: tx.accountId,
+          fitid: tx.fitid,
+          categoryId,
+          markTransfer: match.rule.markTransfer === true,
+        });
+      }
+
+      categoryChanges = changes;
       transactionsUpdated = applyCategoryFromRules(db, updates);
-      if (options.recordHistory && categoryChanges.length > 0) {
-        recordIngestHistory(db, [], [], [], categoryChanges, []);
+      if (options.recordHistory && changes.length > 0) {
+        recordIngestHistory(db, [], [], [], changes, []);
       }
     });
 
     return {
-      rulesLoaded: rulesFile.rules.length,
-      transactionsConsidered: transactions.length,
+      rulesLoaded,
+      transactionsConsidered,
       transactionsUpdated,
       defaultRulesCreated,
       categoryChanges,
