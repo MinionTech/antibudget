@@ -282,6 +282,19 @@ export interface AppendPayeeRuleResult {
   possibleOverlapCategory?: string;
 }
 
+function ruleMayOverlapPayee(rule: CategorizationRule, payeeContains: string): boolean {
+  const upperPayee = payeeContains.toUpperCase();
+  if (rule.payeeContains !== undefined) {
+    const upperExisting = rule.payeeContains.toUpperCase();
+    return upperPayee.includes(upperExisting) || upperExisting.includes(upperPayee);
+  }
+  if (rule.payeeRegex !== undefined) {
+    return compileRegex(rule.payeeRegex).test(payeeContains);
+  }
+  // Memo-only or amount-sign-only rules have no payee filter and may match first.
+  return true;
+}
+
 function isSameSimplePayeeRule(existing: CategorizationRule, candidate: AppendPayeeRuleInput): boolean {
   return (
     existing.category === candidate.category &&
@@ -365,17 +378,8 @@ export function appendPayeeRule(
   fs.writeFileSync(tmpPath, nextYaml, "utf8");
   fs.renameSync(tmpPath, rulesPath);
 
-  const upperPayee = payeeContains.toUpperCase();
   const overlappingRule = existingRules.rules.find(
-    (rule) =>
-      rule.category !== category &&
-      rule.payeeContains !== undefined &&
-      !rule.payeeRegex &&
-      !rule.memoContains &&
-      !rule.memoRegex &&
-      !rule.amountSign &&
-      (upperPayee.includes(rule.payeeContains.toUpperCase()) ||
-        rule.payeeContains.toUpperCase().includes(upperPayee)),
+    (rule) => rule.category !== category && ruleMayOverlapPayee(rule, payeeContains),
   );
   const possibleOverlapCategory = overlappingRule?.category;
 

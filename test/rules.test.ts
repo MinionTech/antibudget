@@ -77,6 +77,24 @@ test("appendPayeeRule appends to existing rules.yaml preserving comments and exi
     });
     assert.equal(overlap.added, true);
     assert.equal(overlap.possibleOverlapCategory, "Groceries");
+
+    const regexRulesPath = path.join(tmpHome, "regex-rules.yaml");
+    fs.writeFileSync(
+      regexRulesPath,
+      `rules:\n  - category: Shopping\n    payee_regex: "(?i)amazon"\n  - category: Credit\n    amount_sign: credit\n`,
+      "utf8",
+    );
+    const regexOverlap = appendPayeeRule(regexRulesPath, {
+      category: "Books",
+      payeeContains: "AMAZON MARKETPLACE",
+    });
+    assert.equal(regexOverlap.possibleOverlapCategory, "Shopping");
+
+    const signOverlap = appendPayeeRule(regexRulesPath, {
+      category: "Refunds",
+      payeeContains: "LOCAL STORE",
+    });
+    assert.equal(signOverlap.possibleOverlapCategory, "Credit");
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
