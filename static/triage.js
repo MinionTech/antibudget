@@ -246,6 +246,11 @@ async function onCategoryChange(select) {
   }
 
   select.disabled = true;
+  const pendingRow = select.closest("tr");
+  const pendingSaveBtn = pendingRow?.querySelector(".save-rule-btn");
+  if (pendingSaveBtn instanceof HTMLButtonElement) {
+    pendingSaveBtn.disabled = true;
+  }
   try {
     const res = await fetch("/api/transactions/category", {
       method: "PUT",
@@ -264,10 +269,6 @@ async function onCategoryChange(select) {
     }
     select.dataset.prevValue = name;
     reconcileAfterRowEdit(select, { categoryName: name });
-    const liveRow = select.closest("tr");
-    if (liveRow) {
-      syncRowSaveRuleButton(liveRow, name);
-    }
     window.dispatchEvent(
       new CustomEvent("antibudget:history-changed", {
         detail: { action: "categorize", source: "row" },
@@ -283,6 +284,9 @@ async function onCategoryChange(select) {
     select.value = prevValue;
   } finally {
     select.disabled = false;
+    if (pendingRow?.isConnected) {
+      syncRowSaveRuleButton(pendingRow, select.dataset.prevValue || null);
+    }
   }
 }
 
@@ -335,6 +339,8 @@ async function onTransferToggle(input) {
 function syncRowSaveRuleButton(row, categoryName) {
   const btn = row.querySelector(".save-rule-btn");
   if (!(btn instanceof HTMLButtonElement)) return;
+  const nextGen = Number(btn.dataset.saveGeneration || "0") + 1;
+  btn.dataset.saveGeneration = String(nextGen);
   const hasPayee = Boolean(row.dataset.payee?.trim());
   const hasCategory = Boolean(categoryName?.trim());
   btn.disabled = !hasPayee || !hasCategory;
@@ -366,7 +372,10 @@ async function onSaveRuleClick(btn) {
   if (!row) return;
   const defaultPayee = row.dataset.payee?.trim() ?? "";
   const sel = row.querySelector("select");
-  const category = sel instanceof HTMLSelectElement ? (sel.dataset.prevValue || sel.value).trim() : "";
+  if (!(sel instanceof HTMLSelectElement) || sel.disabled) {
+    return;
+  }
+  const category = (sel.dataset.prevValue || sel.value).trim();
   if (!defaultPayee || !category) {
     return;
   }
@@ -377,6 +386,8 @@ async function onSaveRuleClick(btn) {
   }
   const cb = row.querySelector('input[type="checkbox"]');
   const markTransfer = cb instanceof HTMLInputElement && cb.checked;
+  const requestGen = Number(btn.dataset.saveGeneration || "0") + 1;
+  btn.dataset.saveGeneration = String(requestGen);
 
   btn.disabled = true;
   try {
@@ -395,11 +406,20 @@ async function onSaveRuleClick(btn) {
       return;
     }
     const data = await res.json();
-    btn.textContent = data.alreadyExists ? "Exists" : "Saved";
+    const currentCategory = (sel.dataset.prevValue || sel.value).trim();
+    if (btn.dataset.saveGeneration !== String(requestGen) || currentCategory !== category) {
+      return;
+    }
+    if (data.shadowedByCategory) {
+      btn.textContent = "Saved (shadowed)";
+      btn.title = `Saved, but an earlier rule (${data.shadowedByCategory}) matches this payee first in rules.yaml`;
+    } else {
+      btn.textContent = data.alreadyExists ? "Exists" : "Saved";
+    }
   } catch (err) {
     window.alert(String(err));
   } finally {
-    btn.disabled = false;
+    btn.disabled = sel.disabled;
   }
 }
 

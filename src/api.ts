@@ -8,7 +8,6 @@ import {
   listAccountBalances,
   listCategories,
   openDatabase,
-  runInTransaction,
   setAccountName,
 } from "./db.js";
 import { handleIngestUpload } from "./upload.js";
@@ -16,7 +15,6 @@ import type { AntibudgetDb } from "./db.js";
 import { assertSafeMutationRequest } from "./http-guard.js";
 import {
   getHistoryStatus,
-  recordIngestHistory,
   redoLedgerMutation,
   undoLedgerMutation,
 } from "./history.js";
@@ -492,14 +490,9 @@ export function handleCategorize(ctx: ApiContext): unknown {
   return withDb(ctx, (db) => {
     let result: ReturnType<typeof categorizeTransactions>;
     try {
-      result = categorizeTransactions({ paths: ctx.paths, db });
+      result = categorizeTransactions({ paths: ctx.paths, db, recordHistory: true });
     } catch (err) {
       throw new ApiError(400, err instanceof Error ? err.message : String(err));
-    }
-    if (result.categoryChanges.length > 0) {
-      runInTransaction(db, () => {
-        recordIngestHistory(db, [], [], [], result.categoryChanges, []);
-      });
     }
     return {
       ok: true,

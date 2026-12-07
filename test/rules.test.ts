@@ -70,6 +70,13 @@ test("appendPayeeRule appends to existing rules.yaml preserving comments and exi
     assert.equal(dup.added, false);
     assert.equal(dup.alreadyExists, true);
     assert.equal(dup.rulesCount, 2);
+
+    const shadowed = appendPayeeRule(rulesPath, {
+      category: "Specialty",
+      payeeContains: "WHOLE FOODS",
+    });
+    assert.equal(shadowed.added, true);
+    assert.equal(shadowed.shadowedByCategory, "Groceries");
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

@@ -279,6 +279,7 @@ export interface AppendPayeeRuleResult {
   alreadyExists: boolean;
   rulesCount: number;
   rule: CategorizationRule;
+  shadowedByCategory?: string;
 }
 
 function isSameSimplePayeeRule(existing: CategorizationRule, candidate: AppendPayeeRuleInput): boolean {
@@ -364,10 +365,21 @@ export function appendPayeeRule(
   fs.writeFileSync(tmpPath, nextYaml, "utf8");
   fs.renameSync(tmpPath, rulesPath);
 
+  const earlierMatch = findFirstMatchingRule(existingRules.rules, {
+    payee: payeeContains,
+    memo: null,
+    amountCents: 0,
+  });
+  const shadowedByCategory =
+    earlierMatch && earlierMatch.rule.category !== category
+      ? earlierMatch.rule.category
+      : undefined;
+
   return {
     added: true,
     alreadyExists: false,
     rulesCount: roundTrip.rules.length,
     rule: candidate,
+    ...(shadowedByCategory ? { shadowedByCategory } : {}),
   };
 }

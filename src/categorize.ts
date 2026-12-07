@@ -14,7 +14,7 @@ import {
   loadRules,
   type RulesFile,
 } from "./rules.js";
-import type { IngestCategoryChange } from "./history.js";
+import { recordIngestHistory, type IngestCategoryChange } from "./history.js";
 
 export interface CategorizeResult {
   rulesLoaded: number;
@@ -31,6 +31,8 @@ export interface CategorizeOptions {
   createDefaultRules?: boolean;
   /** When true with createDefaultRules, write rules.yaml only (do not apply to transactions). */
   initRulesOnly?: boolean;
+  /** When true, record a reversible history entry in the same transaction. */
+  recordHistory?: boolean;
 }
 
 export function categorizeTransactions(options: CategorizeOptions = {}): CategorizeResult {
@@ -106,6 +108,9 @@ export function categorizeTransactions(options: CategorizeOptions = {}): Categor
     let transactionsUpdated = 0;
     runInTransaction(db, () => {
       transactionsUpdated = applyCategoryFromRules(db, updates);
+      if (options.recordHistory && categoryChanges.length > 0) {
+        recordIngestHistory(db, [], [], [], categoryChanges, []);
+      }
     });
 
     return {
