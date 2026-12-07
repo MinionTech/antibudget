@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
+import { Document, isSeq, parse as parseYaml, parseDocument } from "yaml";
 
 import type { AntibudgetPaths } from "./config.js";
 
@@ -266,4 +266,128 @@ export function findFirstMatchingRule(
     }
   }
   return undefined;
+}
+
+export interface AppendPayeeRuleInput {
+  category: string;
+  payeeContains: string;
+  markTransfer?: boolean;
+}
+
+export interface AppendPayeeRuleResult {
+  added: boolean;
+  alreadyExists: boolean;
+  rulesCount: number;
+  rule: CategorizationRule;
+  possibleOverlapCategory?: string;
+}
+
+function ruleMayOverlapPayee(rule: CategorizationRule, payeeContains: string): boolean {
+  const upperPayee = payeeContains.toUpperCase();
+  if (rule.payeeContains !== undefined) {
+    const upperExisting = rule.payeeContains.toUpperCase();
+    return upperPayee.includes(upperExisting) || upperExisting.includes(upperPayee);
+  }
+  if (rule.payeeRegex !== undefined) {
+    return compileRegex(rule.payeeRegex).test(payeeContains);
+  }
+  // Memo-only or amount-sign-only rules have no payee filter and may match first.
+  return true;
+}
+
+function isSameSimplePayeeRule(existing: CategorizationRule, candidate: AppendPayeeRuleInput): boolean {
+  return (
+    existing.category === candidate.category &&
+    (existing.payeeContains?.toUpperCase() ?? "") === candidate.payeeContains.toUpperCase() &&
+    existing.payeeRegex === undefined &&
+    existing.memoContains === undefined &&
+    existing.memoRegex === undefined &&
+    existing.amountSign === undefined &&
+    Boolean(existing.markTransfer) === Boolean(candidate.markTransfer)
+  );
+}
+
+/**
+ * Append a simple payee_contains rule to rules.yaml, preserving existing rules
+ * and validating the YAML round-trip before writing.
+ */
+export function appendPayeeRule(
+  rulesPath: string,
+  input: AppendPayeeRuleInput,
+): AppendPayeeRuleResult {
+  const category = input.category.trim();
+  const payeeContains = input.payeeContains.trim();
+  if (!category) {
+    throw new Error("category must be a non-empty string");
+  }
+  if (!payeeContains) {
+    throw new Error("payeeContains must be a non-empty string");
+  }
+  const markTransfer = input.markTransfer === true ? true : undefined;
+  const candidate: CategorizationRule = {
+    category,
+    payeeContains,
+    ...(markTransfer ? { markTransfer: true } : {}),
+  };
+
+  const exists = fs.existsSync(rulesPath);
+  const existingContent = exists ? fs.readFileSync(rulesPath, "utf8") : null;
+  const existingRules = existingContent !== null ? parseRulesYaml(existingContent) : { rules: [] };
+
+  if (existingRules.rules.some((rule) => isSameSimplePayeeRule(rule, { category, payeeContains, markTransfer }))) {
+    return {
+      added: false,
+      alreadyExists: true,
+      rulesCount: existingRules.rules.length,
+      rule: candidate,
+    };
+  }
+
+  const rawRule: Record<string, unknown> = {
+    category,
+    payee_contains: payeeContains,
+    ...(markTransfer ? { mark_transfer: true } : {}),
+  };
+
+  let doc: Document;
+  if (existingContent !== null) {
+    doc = parseDocument(existingContent);
+    const rulesNode = doc.get("rules", true);
+    if (!isSeq(rulesNode)) {
+      throw new Error("rules.yaml must contain a top-level rules: list");
+    }
+    rulesNode.add(doc.createNode(rawRule));
+  } else {
+    doc = new Document({ rules: [rawRule] });
+  }
+
+  const nextYaml = doc.toString();
+  const roundTrip = parseRulesYaml(nextYaml);
+  const lastRule = roundTrip.rules[roundTrip.rules.length - 1];
+  if (
+    roundTrip.rules.length !== existingRules.rules.length + 1 ||
+    !lastRule ||
+    lastRule.category !== category ||
+    lastRule.payeeContains !== payeeContains
+  ) {
+    throw new Error("YAML round-trip validation failed for rules.yaml");
+  }
+
+  fs.mkdirSync(path.dirname(rulesPath), { recursive: true });
+  const tmpPath = `${rulesPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmpPath, nextYaml, "utf8");
+  fs.renameSync(tmpPath, rulesPath);
+
+  const overlappingRule = existingRules.rules.find(
+    (rule) => rule.category !== category && ruleMayOverlapPayee(rule, payeeContains),
+  );
+  const possibleOverlapCategory = overlappingRule?.category;
+
+  return {
+    added: true,
+    alreadyExists: false,
+    rulesCount: roundTrip.rules.length,
+    rule: candidate,
+    ...(possibleOverlapCategory ? { possibleOverlapCategory } : {}),
+  };
 }

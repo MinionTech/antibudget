@@ -214,6 +214,7 @@ function reconcileAfterRowEdit(el, updated) {
           sel.dataset.prevValue = updated.categoryName || "";
           populateRowCategorySelect(sel, updated.categoryName || null);
         }
+        syncRowSaveRuleButton(liveRow, updated.categoryName || null);
       }
       if (updated.isTransfer !== undefined) {
         const cb = liveRow.querySelector('input[type="checkbox"]');
@@ -245,6 +246,11 @@ async function onCategoryChange(select) {
   }
 
   select.disabled = true;
+  const pendingRow = select.closest("tr");
+  const pendingSaveBtn = pendingRow?.querySelector(".save-rule-btn");
+  if (pendingSaveBtn instanceof HTMLButtonElement) {
+    pendingSaveBtn.disabled = true;
+  }
   try {
     const res = await fetch("/api/transactions/category", {
       method: "PUT",
@@ -278,6 +284,9 @@ async function onCategoryChange(select) {
     select.value = prevValue;
   } finally {
     select.disabled = false;
+    if (pendingRow?.isConnected) {
+      syncRowSaveRuleButton(pendingRow, select.dataset.prevValue || null);
+    }
   }
 }
 
@@ -324,6 +333,133 @@ async function onTransferToggle(input) {
     input.checked = !nextChecked;
   } finally {
     input.disabled = false;
+  }
+}
+
+function syncRowSaveRuleButton(row, categoryName) {
+  const btn = row.querySelector(".save-rule-btn");
+  if (!(btn instanceof HTMLButtonElement)) return;
+  const nextGen = Number(btn.dataset.saveGeneration || "0") + 1;
+  btn.dataset.saveGeneration = String(nextGen);
+  const hasPayee = Boolean(row.dataset.payee?.trim());
+  const hasCategory = Boolean(categoryName?.trim());
+  btn.disabled = !hasPayee || !hasCategory;
+  btn.textContent = "Save rule";
+  btn.title = btn.disabled
+    ? "Requires both payee and category"
+    : "Append payee_contains rule to rules.yaml";
+}
+
+function saveRuleButton(tx) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "save-rule-btn";
+  const hasPayee = Boolean(tx.payee?.trim());
+  const hasCategory = Boolean(tx.categoryName?.trim());
+  btn.disabled = !hasPayee || !hasCategory;
+  btn.textContent = "Save rule";
+  btn.title = btn.disabled
+    ? "Requires both payee and category"
+    : "Append payee_contains rule to rules.yaml";
+  btn.addEventListener("click", () => {
+    void onSaveRuleClick(btn);
+  });
+  return btn;
+}
+
+async function onSaveRuleClick(btn) {
+  const row = btn.closest("tr");
+  if (!row) return;
+  const defaultPayee = row.dataset.payee?.trim() ?? "";
+  const sel = row.querySelector("select");
+  if (!(sel instanceof HTMLSelectElement) || sel.disabled) {
+    return;
+  }
+  const category = (sel.dataset.prevValue || sel.value).trim();
+  if (!defaultPayee || !category) {
+    return;
+  }
+  const entered = window.prompt("Save rule: payee contains (case-insensitive)", defaultPayee);
+  const payeeContains = entered?.trim() ?? "";
+  if (!payeeContains) {
+    return;
+  }
+  const cb = row.querySelector('input[type="checkbox"]');
+  const markTransfer = cb instanceof HTMLInputElement && cb.checked;
+  const requestGen = Number(btn.dataset.saveGeneration || "0") + 1;
+  btn.dataset.saveGeneration = String(requestGen);
+
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        category,
+        payeeContains,
+        ...(markTransfer ? { markTransfer: true } : {}),
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      window.alert(err.error ?? "Save rule failed");
+      return;
+    }
+    const data = await res.json();
+    const currentCategory = (sel.dataset.prevValue || sel.value).trim();
+    if (btn.dataset.saveGeneration !== String(requestGen) || currentCategory !== category) {
+      return;
+    }
+    if (data.possibleOverlapCategory) {
+      btn.textContent = "Saved (overlap)";
+      btn.title = `Saved, but an earlier rule (${data.possibleOverlapCategory}) may match first in rules.yaml`;
+    } else {
+      btn.textContent = data.alreadyExists ? "Exists" : "Saved";
+    }
+  } catch (err) {
+    window.alert(String(err));
+  } finally {
+    if (btn.dataset.saveGeneration === String(requestGen)) {
+      btn.disabled = sel.disabled;
+    }
+  }
+}
+
+async function runCategorizeRules(btn) {
+  const statusEl = document.getElementById("categorize-status");
+  btn.disabled = true;
+  if (statusEl) {
+    statusEl.textContent = "Running rules…";
+  }
+  try {
+    const res = await fetch("/api/categorize", { method: "POST" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      window.alert(err.error ?? "Categorize failed");
+      if (statusEl) statusEl.textContent = "";
+      return;
+    }
+    const data = await res.json();
+    if (statusEl) {
+      if (data.rulesLoaded === 0) {
+        statusEl.textContent = "No rules in rules.yaml.";
+      } else {
+        const n = data.transactionsUpdated ?? 0;
+        statusEl.textContent = `Updated ${n} transaction${n === 1 ? "" : "s"} (${data.rulesLoaded} rules).`;
+      }
+    }
+    if ((data.transactionsUpdated ?? 0) > 0) {
+      window.dispatchEvent(
+        new CustomEvent("antibudget:history-changed", {
+          detail: { action: "categorize", source: "rules" },
+        }),
+      );
+    }
+  } catch (err) {
+    window.alert(String(err));
+    if (statusEl) statusEl.textContent = "";
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -447,7 +583,7 @@ async function loadTransactions() {
       const tr = document.createElement("tr");
       tr.dataset.placeholder = "true";
       const td = document.createElement("td");
-      td.colSpan = 7;
+      td.colSpan = 8;
       td.className = "status";
       if (hasActiveFilter(filters)) {
         td.textContent = emptyTransactionsMessage(filters, 0);
@@ -480,6 +616,7 @@ async function loadTransactions() {
       const tr = document.createElement("tr");
       tr.dataset.acctId = tx.acctId;
       tr.dataset.fitid = tx.fitid;
+      tr.dataset.payee = tx.payee ?? "";
 
       const postedTd = document.createElement("td");
       postedTd.textContent = tx.postedAt.slice(0, 10);
@@ -510,6 +647,10 @@ async function loadTransactions() {
       transferTd.className = "transfer-cell";
       transferTd.appendChild(transferCheckbox(tx.acctId, tx.fitid, tx.isTransfer));
       tr.appendChild(transferTd);
+
+      const ruleTd = document.createElement("td");
+      ruleTd.appendChild(saveRuleButton(tx));
+      tr.appendChild(ruleTd);
 
       tbody.appendChild(tr);
     }
@@ -550,6 +691,12 @@ async function init() {
       void loadTransactions().catch((err) => window.alert(String(err)));
     });
   }
+
+  document.getElementById("run-categorize")?.addEventListener("click", (ev) => {
+    if (ev.currentTarget instanceof HTMLButtonElement) {
+      void runCategorizeRules(ev.currentTarget);
+    }
+  });
 
   document.getElementById("reload")?.addEventListener("click", () => {
     void loadAccountsSafe();

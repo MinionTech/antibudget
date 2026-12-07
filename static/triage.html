@@ -25,6 +25,8 @@
         <button type="button" class="mode-btn" data-mode="uncategorized" aria-pressed="true">Uncategorized</button>
         <button type="button" class="mode-btn" data-mode="all" aria-pressed="false">All transactions</button>
       </div>
+      <button type="button" id="run-categorize">Run rules</button>
+      <span id="categorize-status" class="status" role="status"></span>
       <div id="history-controls"></div>
     </div>
     <div class="filter-bar">
@@ -70,6 +72,7 @@
           <th class="num">Amount</th>
           <th>Category</th>
           <th>Transfer</th>
+          <th>Rule</th>
         </tr>
       </thead>
       <tbody id="triage-body"></tbody>
