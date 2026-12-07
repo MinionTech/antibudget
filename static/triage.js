@@ -419,7 +419,9 @@ async function onSaveRuleClick(btn) {
   } catch (err) {
     window.alert(String(err));
   } finally {
-    btn.disabled = sel.disabled;
+    if (btn.dataset.saveGeneration === String(requestGen)) {
+      btn.disabled = sel.disabled;
+    }
   }
 }
 
