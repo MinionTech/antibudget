@@ -900,6 +900,168 @@ test("GET /api/transactions, GET /api/accounts, PUT /api/transactions/transfer, 
     assert.match(triageHtml, /id="month-filter"/);
     assert.match(triageHtml, /id="category-filter"/);
     assert.match(triageHtml, /id="transfer-filter"/);
+    assert.match(triageHtml, /id="run-categorize"/);
+    assert.match(triageHtml, /<th>Rule<\/th>/);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      started.server.close((err) => (err ? reject(err) : resolve()));
+    });
+    fs.rmSync(paths.home, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/categorize applies rules respecting manual override with undo/redo, and POST /api/rules saves payee rules", async () => {
+  const paths = resolvePaths({
+    home: fs.mkdtempSync(path.join(os.tmpdir(), "antibudget-categorize-api-")),
+    createDirs: true,
+  });
+
+  const db = openDatabase(paths.dbPath);
+  const acct = upsertAccount(db, "acct-1", 100_000);
+  const manualCatId = getOrCreateCategory(db, "ManualOverrideCat");
+  for (const tx of [
+    {
+      accountId: acct.id,
+      fitid: "tx-rule-match",
+      postedAt: "2026-03-02",
+      amountCents: -2500,
+      trntype: "DEBIT",
+      payee: "FRESH MARKET #12",
+      memo: "Groceries",
+    },
+    {
+      accountId: acct.id,
+      fitid: "tx-manual-protected",
+      postedAt: "2026-03-03",
+      amountCents: -1800,
+      trntype: "DEBIT",
+      payee: "FRESH MARKET #99",
+      memo: "Manual override",
+    },
+    {
+      accountId: acct.id,
+      fitid: "tx-new-rule-target",
+      postedAt: "2026-03-04",
+      amountCents: -1200,
+      trntype: "DEBIT",
+      payee: "ROASTERS COFFEE",
+      memo: "Latte",
+    },
+  ]) {
+    insertTransactionIgnore(db, tx);
+  }
+  db.prepare(
+    "UPDATE transactions SET category_id = ?, is_manual_override = 1 WHERE account_id = ? AND fitid = ?",
+  ).run(manualCatId, acct.id, "tx-manual-protected");
+  db.close();
+
+  fs.writeFileSync(
+    paths.rulesPath,
+    `# Existing comment\nrules:\n  - category: Groceries\n    payee_contains: FRESH MARKET\n`,
+    "utf8",
+  );
+
+  const started = await startAntibudgetServer({ port: 0, home: paths.home });
+  try {
+    // 1. POST /api/categorize applies rules and protects is_manual_override = 1
+    const catRes = await fetch(`${started.url}/api/categorize`, { method: "POST" });
+    assert.equal(catRes.status, 200);
+    const catBody = (await catRes.json()) as {
+      ok: boolean;
+      rulesLoaded: number;
+      transactionsConsidered: number;
+      transactionsUpdated: number;
+    };
+    assert.equal(catBody.ok, true);
+    assert.equal(catBody.rulesLoaded, 1);
+    assert.equal(catBody.transactionsConsidered, 3);
+    assert.equal(catBody.transactionsUpdated, 1);
+
+    const txRes = await fetch(`${started.url}/api/transactions`);
+    const txs = (
+      (await txRes.json()) as {
+        transactions: { fitid: string; categoryName: string | null; isManualOverride: boolean }[];
+      }
+    ).transactions;
+    const byFitid = new Map(txs.map((t) => [t.fitid, t]));
+    assert.equal(byFitid.get("tx-rule-match")?.categoryName, "Groceries");
+    assert.equal(byFitid.get("tx-rule-match")?.isManualOverride, false);
+    assert.equal(byFitid.get("tx-manual-protected")?.categoryName, "ManualOverrideCat");
+    assert.equal(byFitid.get("tx-manual-protected")?.isManualOverride, true);
+    assert.equal(byFitid.get("tx-new-rule-target")?.categoryName, null);
+
+    // 2. Undo and redo the categorize event
+    const statusBeforeUndo = (await (
+      await fetch(`${started.url}/api/history/status`)
+    ).json()) as { canUndo: boolean; undoLabel: string | null };
+    assert.equal(statusBeforeUndo.canUndo, true);
+    assert.match(statusBeforeUndo.undoLabel ?? "", /Re-categorize 1 transaction/);
+
+    const undoRes = await fetch(`${started.url}/api/history/undo`, { method: "POST" });
+    assert.equal(undoRes.status, 200);
+    const afterUndoTxs = (
+      (await (await fetch(`${started.url}/api/transactions`)).json()) as {
+        transactions: { fitid: string; categoryName: string | null }[];
+      }
+    ).transactions;
+    assert.equal(
+      afterUndoTxs.find((t) => t.fitid === "tx-rule-match")?.categoryName,
+      null,
+    );
+
+    const redoRes = await fetch(`${started.url}/api/history/redo`, { method: "POST" });
+    assert.equal(redoRes.status, 200);
+    const afterRedoTxs = (
+      (await (await fetch(`${started.url}/api/transactions`)).json()) as {
+        transactions: { fitid: string; categoryName: string | null }[];
+      }
+    ).transactions;
+    assert.equal(
+      afterRedoTxs.find((t) => t.fitid === "tx-rule-match")?.categoryName,
+      "Groceries",
+    );
+
+    // 3. POST /api/rules appends a payee_contains rule without corrupting existing rules
+    const badRuleRes = await fetch(`${started.url}/api/rules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ category: "", payeeContains: "ROASTERS" }),
+    });
+    assert.equal(badRuleRes.status, 400);
+
+    const saveRuleRes = await fetch(`${started.url}/api/rules`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ category: "Coffee", payeeContains: "ROASTERS COFFEE" }),
+    });
+    assert.equal(saveRuleRes.status, 200);
+    const saveRuleBody = (await saveRuleRes.json()) as {
+      ok: boolean;
+      added: boolean;
+      rulesCount: number;
+    };
+    assert.equal(saveRuleBody.ok, true);
+    assert.equal(saveRuleBody.added, true);
+    assert.equal(saveRuleBody.rulesCount, 2);
+
+    const rulesText = fs.readFileSync(paths.rulesPath, "utf8");
+    assert.match(rulesText, /# Existing comment/);
+    assert.match(rulesText, /FRESH MARKET/);
+    assert.match(rulesText, /ROASTERS COFFEE/);
+
+    // 4. Re-running POST /api/categorize now picks up the newly saved rule
+    const catRes2 = await fetch(`${started.url}/api/categorize`, { method: "POST" });
+    assert.equal(catRes2.status, 200);
+    const catBody2 = (await catRes2.json()) as { transactionsUpdated: number; rulesLoaded: number };
+    assert.equal(catBody2.rulesLoaded, 2);
+    assert.equal(catBody2.transactionsUpdated, 1);
+
+    const finalTxs = (
+      (await (await fetch(`${started.url}/api/transactions`)).json()) as {
+        transactions: { fitid: string; categoryName: string | null }[];
+      }
+    ).transactions;
+    assert.equal(finalTxs.find((t) => t.fitid === "tx-new-rule-target")?.categoryName, "Coffee");
   } finally {
     await new Promise<void>((resolve, reject) => {
       started.server.close((err) => (err ? reject(err) : resolve()));

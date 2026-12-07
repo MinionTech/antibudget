@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 
+import { categorizeTransactions } from "./categorize.js";
 import type { AntibudgetPaths } from "./config.js";
 import { resolvePaths } from "./config.js";
 import {
@@ -7,6 +8,7 @@ import {
   listAccountBalances,
   listCategories,
   openDatabase,
+  runInTransaction,
   setAccountName,
 } from "./db.js";
 import { handleIngestUpload } from "./upload.js";
@@ -14,9 +16,11 @@ import type { AntibudgetDb } from "./db.js";
 import { assertSafeMutationRequest } from "./http-guard.js";
 import {
   getHistoryStatus,
+  recordIngestHistory,
   redoLedgerMutation,
   undoLedgerMutation,
 } from "./history.js";
+import { appendPayeeRule } from "./rules.js";
 import {
   setManualTransactionCategoryInDb,
   setManualTransactionTransferInDb,
@@ -484,6 +488,67 @@ export function handleSetAccountName(
   });
 }
 
+export function handleCategorize(ctx: ApiContext): unknown {
+  return withDb(ctx, (db) => {
+    let result: ReturnType<typeof categorizeTransactions>;
+    try {
+      result = categorizeTransactions({ paths: ctx.paths, db });
+    } catch (err) {
+      throw new ApiError(400, err instanceof Error ? err.message : String(err));
+    }
+    if (result.categoryChanges.length > 0) {
+      runInTransaction(db, () => {
+        recordIngestHistory(db, [], [], [], result.categoryChanges, []);
+      });
+    }
+    return {
+      ok: true,
+      rulesLoaded: result.rulesLoaded,
+      transactionsConsidered: result.transactionsConsidered,
+      transactionsUpdated: result.transactionsUpdated,
+    };
+  });
+}
+
+function parseSaveRuleBody(raw: unknown): {
+  category: string;
+  payeeContains: string;
+  markTransfer?: boolean;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "Request body must be a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const category = typeof obj.category === "string" ? obj.category.trim() : "";
+  if (!category) {
+    throw new ApiError(400, "category must be a non-empty string");
+  }
+  const payeeContains = typeof obj.payeeContains === "string" ? obj.payeeContains.trim() : "";
+  if (!payeeContains) {
+    throw new ApiError(400, "payeeContains must be a non-empty string");
+  }
+  if (obj.markTransfer !== undefined && typeof obj.markTransfer !== "boolean") {
+    throw new ApiError(400, "markTransfer must be a boolean");
+  }
+  return {
+    category,
+    payeeContains,
+    ...(obj.markTransfer === true ? { markTransfer: true } : {}),
+  };
+}
+
+export function handleSaveRule(
+  ctx: ApiContext,
+  body: { category: string; payeeContains: string; markTransfer?: boolean },
+): unknown {
+  try {
+    const result = appendPayeeRule(ctx.paths.rulesPath, body);
+    return { ok: true, ...result };
+  } catch (err) {
+    throw new ApiError(400, err instanceof Error ? err.message : String(err));
+  }
+}
+
 export function handleApiRequest(
   ctx: ApiContext,
   method: string,
@@ -547,6 +612,16 @@ export function handleApiRequest(
       const raw = await readJsonBody<unknown>(req);
       const body = parseSetTransferBody(raw);
       return { status: 200, body: handleSetTransactionTransfer(ctx, body) };
+    }
+    if (method === "POST" && pathname === "/api/categorize") {
+      assertSafeMutationRequest(req);
+      return { status: 200, body: handleCategorize(ctx) };
+    }
+    if (method === "POST" && pathname === "/api/rules") {
+      assertSafeMutationRequest(req);
+      const raw = await readJsonBody<unknown>(req);
+      const body = parseSaveRuleBody(raw);
+      return { status: 200, body: handleSaveRule(ctx, body) };
     }
     if (method === "GET" && pathname === "/api/history/status") {
       return { status: 200, body: handleGetHistoryStatus(ctx) };
